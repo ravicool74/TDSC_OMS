@@ -13,6 +13,25 @@ import { canView, canWrite } from '@/src/rbac';
 const TASK_STATUSES = ['all', 'todo', 'doing', 'done'];
 const PAYMENT_STATUSES = ['all', 'pending_dues', 'cleared'];
 
+const WORKFLOW_BUTTONS = [
+  { key: 'send_next_level', label: 'Send Next Level', color: '#059669' },
+  { key: 'back_previous_level', label: 'Back Previous Level', color: '#D97706' },
+  { key: 'finish', label: 'Finish', color: '#10B981' },
+  { key: 'reopen', label: 'Reopen', color: '#7C3AED' },
+  { key: 'edit', label: 'Edit', color: '#2563EB' },
+  { key: 'delete', label: 'Delete', color: '#DC2626' },
+  { key: 'update', label: 'Update', color: '#0284C7' },
+] as const;
+
+const ALL_BTN_KEYS = WORKFLOW_BUTTONS.map(b => b.key);
+
+const normalizeStatusBucket = (st?: string) => {
+  const s = (st || 'todo').toLowerCase();
+  if (s === 'done' || s === 'completed') return 'done';
+  if (s === 'doing' || s === 'in_progress' || s === 'under_review') return 'doing';
+  return 'todo';
+};
+
 const fmtCurr = (v: number | string | null | undefined) => {
   const n = Number(v || 0);
   return `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -53,8 +72,6 @@ export default function TasksScreen() {
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [busyBulk, setBusyBulk] = useState(false);
   const [bulkModal, setBulkModal] = useState<'stage' | 'assign' | 'priority' | null>(null);
-  const [bulkStage, setBulkStage] = useState('todo');
-  const [bulkPriority, setBulkPriority] = useState('medium');
   const [staffList, setStaffList] = useState<any[]>([]);
 
   // Service Workflow Configuration Modal for Admin
@@ -62,9 +79,35 @@ export default function TasksScreen() {
   const [workflows, setWorkflows] = useState<any[]>([]);
   const [loadingWorkflows, setLoadingWorkflows] = useState(false);
   const [selectedService, setSelectedService] = useState<any | null>(null);
-  const [newStageName, setNewStageName] = useState('');
-  const [newStageRole, setNewStageRole] = useState('DEO');
   const [savingWorkflow, setSavingWorkflow] = useState(false);
+
+  // Catalog services, staff & posts options for Workflow Engine
+  const [catalogServices, setCatalogServices] = useState<any[]>([]);
+  const [wfStaffOptions, setWfStaffOptions] = useState<any[]>([]);
+  const [wfPostOptions, setWfPostOptions] = useState<any[]>([]);
+
+  // New / Edit Workflow Service Picker Modal
+  const [showAddWfService, setShowAddWfService] = useState(false);
+  const [newWfServiceName, setNewWfServiceName] = useState('');
+  const [showLinkMultiServices, setShowLinkMultiServices] = useState(false);
+
+  // Stage Form (Add / Edit Stage in Workflow Engine)
+  const [editingStageIdx, setEditingStageIdx] = useState<number | null>(null);
+  const [newStageName, setNewStageName] = useState('');
+  const [newStageEmployeeId, setNewStageEmployeeId] = useState<string | null>(null);
+  const [newStageEmployeeName, setNewStageEmployeeName] = useState('');
+  const [newStagePost, setNewStagePost] = useState('');
+  const [newStagePostId, setNewStagePostId] = useState<string | null>(null);
+  const [newStageActionPerformed, setNewStageActionPerformed] = useState('');
+  const [newStageAllowedButtons, setNewStageAllowedButtons] = useState<string[]>([...ALL_BTN_KEYS]);
+  const [showStageEmpPicker, setShowStageEmpPicker] = useState(false);
+  const [showStagePostPicker, setShowStagePostPicker] = useState(false);
+  const [stageEmpSearch, setStageEmpSearch] = useState('');
+
+  // Admin Button Control Panel (Per-User permissions in Workflow Engine)
+  const [permUserId, setPermUserId] = useState<string>('');
+  const [permUserSearch, setPermUserSearch] = useState('');
+  const [permTargetStageIdx, setPermTargetStageIdx] = useState<number | 'workflow'>('workflow');
 
   const load = useCallback(async () => {
     try {
@@ -109,7 +152,7 @@ export default function TasksScreen() {
       }
     } else {
       if (filter !== 'all') {
-        list = list.filter(t => t.status === filter);
+        list = list.filter(t => normalizeStatusBucket(t.status) === filter);
       }
     }
     return list;
@@ -144,7 +187,7 @@ export default function TasksScreen() {
     if (!ok) return;
     setBusyBulk(true);
     try {
-      const res: any = await api.post('/tasks/bulk-action', { task_ids: ids, action: 'delete' });
+      const res: any = await api.post('/tasks/bulk-action', { ids, action: 'delete' });
       notify('Deleted', res?.message || `${res?.deleted || 0} tasks deleted`);
       exitSelectMode();
       await load();
@@ -161,9 +204,9 @@ export default function TasksScreen() {
     if (ids.length === 0) return;
     setBusyBulk(true);
     try {
-      const payload = { task_ids: ids, action, ...extra };
+      const payload = { ids, action, ...extra };
       const res: any = await api.post('/tasks/bulk-action', payload);
-      notify('Updated', res?.message || `${res?.modified || 0} tasks updated`);
+      notify('Updated', res?.message || `${res?.modified || res?.count || 0} tasks updated`);
       setBulkModal(null);
       exitSelectMode();
       await load();
@@ -177,8 +220,13 @@ export default function TasksScreen() {
   const openAssignModal = async () => {
     setBulkModal('assign');
     try {
-      const emps = await api.get<any[]>('/employees').catch(() => []);
-      setStaffList(emps || []);
+      const opts = await api.getServiceAssignmentOptions().catch(() => ({ staff: [] }));
+      if (opts?.staff?.length) {
+        setStaffList(opts.staff);
+      } else {
+        const emps = await api.get<any[]>('/employees').catch(() => []);
+        setStaffList(emps || []);
+      }
     } catch {}
   };
 
@@ -193,16 +241,40 @@ export default function TasksScreen() {
     catch (e: any) { notify('Failed', e?.message || 'Try again'); }
   };
 
+  // ================= Workflow Engine Functions =================
+  const resetStageDraft = () => {
+    setEditingStageIdx(null);
+    setNewStageName('');
+    setNewStageEmployeeId(null);
+    setNewStageEmployeeName('');
+    setNewStagePost('');
+    setNewStagePostId(null);
+    setNewStageActionPerformed('');
+    setNewStageAllowedButtons([...ALL_BTN_KEYS]);
+    setShowStageEmpPicker(false);
+    setShowStagePostPicker(false);
+  };
+
   const openWorkflowConfig = async () => {
-    if (!canWriteTaskFollowup) {
+    if (!canWriteTaskFollowup && !isAdmin) {
       notify('Permission Denied', 'Aapke pass service workflows configure karne ka right nahi hai.');
       return;
     }
     setWorkflowModal(true);
     setLoadingWorkflows(true);
+    resetStageDraft();
+    setShowAddWfService(false);
+    setShowLinkMultiServices(false);
     try {
-      const list = await api.getServiceWorkflows();
+      const [list, svcs, opts] = await Promise.all([
+        api.getServiceWorkflows(),
+        api.get<any[]>('/services').catch(() => []),
+        api.getServiceAssignmentOptions().catch(() => ({ staff: [], posts: [] })),
+      ]);
       setWorkflows(list || []);
+      setCatalogServices(svcs || []);
+      setWfStaffOptions(opts?.staff || []);
+      setWfPostOptions(opts?.posts || []);
       if (list && list.length > 0) setSelectedService(list[0]);
     } catch (e: any) {
       notify('Failed to load workflows', e?.message);
@@ -211,21 +283,120 @@ export default function TasksScreen() {
     }
   };
 
-  const addStageToSelected = () => {
-    if (!newStageName.trim() || !selectedService) return;
-    const currentStages = selectedService.stages || [];
-    const newStage = {
-      order: currentStages.length,
-      name: newStageName.trim(),
-      role: newStageRole,
-      description: `Stage for ${selectedService.service_name}`,
-      color: '#3B82F6'
+  const handleSelectWorkflow = (wf: any) => {
+    setSelectedService(wf);
+    resetStageDraft();
+    setPermTargetStageIdx('workflow');
+    setPermUserId('');
+    setShowLinkMultiServices(false);
+  };
+
+  const handleCreateNewServiceWorkflow = (svcName: string, svcId?: string) => {
+    const clean = svcName.trim();
+    if (!clean) return;
+    const exists = workflows.find(w => (w.service_name || '').toLowerCase() === clean.toLowerCase());
+    if (exists) {
+      handleSelectWorkflow(exists);
+      setShowAddWfService(false);
+      setNewWfServiceName('');
+      return;
+    }
+    const blankWf = {
+      id: undefined,
+      service_id: svcId || null,
+      service_name: clean,
+      linked_services: svcId ? [{ service_id: svcId, service_name: clean }] : [],
+      service_names: [clean],
+      user_button_permissions: {},
+      stages: [
+        {
+          order: 0,
+          name: 'Initial Review & Execution',
+          role: 'Task Leader',
+          post: 'Task Leader',
+          action_performed: `Execute ${clean} step`,
+          description: `Execute ${clean} step`,
+          color: '#3B82F6',
+          allowed_buttons: [...ALL_BTN_KEYS],
+          button_permissions: {},
+        },
+      ],
     };
+    setWorkflows(prev => [blankWf, ...prev]);
+    handleSelectWorkflow(blankWf);
+    setShowAddWfService(false);
+    setNewWfServiceName('');
+  };
+
+  const toggleLinkedServiceOnSelected = (svc: any) => {
+    if (!selectedService) return;
+    const currentLinked: any[] = selectedService.linked_services || [];
+    const exists = currentLinked.some((ls: any) => ls.service_name === svc.name || (svc.id && ls.service_id === svc.id));
+    let nextLinked: any[];
+    if (exists) {
+      nextLinked = currentLinked.filter((ls: any) => ls.service_name !== svc.name && (!svc.id || ls.service_id !== svc.id));
+    } else {
+      nextLinked = [...currentLinked, { service_id: svc.id, service_name: svc.name }];
+    }
+    const nextNames = Array.from(new Set([
+      selectedService.service_name,
+      ...nextLinked.map((ls: any) => ls.service_name),
+    ].filter(Boolean)));
     setSelectedService({
       ...selectedService,
-      stages: [...currentStages, newStage]
+      linked_services: nextLinked,
+      service_names: nextNames,
     });
-    setNewStageName('');
+  };
+
+  const toggleStageAllowedButton = (btnKey: string) => {
+    setNewStageAllowedButtons(prev =>
+      prev.includes(btnKey) ? prev.filter(k => k !== btnKey) : [...prev, btnKey]
+    );
+  };
+
+  const saveStageToSelected = () => {
+    if (!newStageName.trim() || !selectedService) {
+      notify('Validation', 'Stage name is required.');
+      return;
+    }
+    const currentStages = [...(selectedService.stages || [])];
+    const existingStage = editingStageIdx !== null ? currentStages[editingStageIdx] : null;
+    const stageObj = {
+      order: editingStageIdx !== null ? editingStageIdx : currentStages.length,
+      name: newStageName.trim(),
+      employee_id: newStageEmployeeId,
+      employee_name: newStageEmployeeName.trim() || null,
+      post: newStagePost.trim() || 'Staff',
+      post_id: newStagePostId,
+      role: newStagePost.trim() || 'Staff',
+      action_performed: newStageActionPerformed.trim() || `Perform ${newStageName.trim()}`,
+      description: newStageActionPerformed.trim() || `Perform ${newStageName.trim()}`,
+      color: '#3B82F6',
+      allowed_buttons: newStageAllowedButtons.length ? newStageAllowedButtons : [...ALL_BTN_KEYS],
+      button_permissions: existingStage?.button_permissions || {},
+    };
+    if (editingStageIdx !== null) {
+      currentStages[editingStageIdx] = stageObj;
+    } else {
+      currentStages.push(stageObj);
+    }
+    setSelectedService({
+      ...selectedService,
+      stages: currentStages.map((s: any, i: number) => ({ ...s, order: i })),
+    });
+    resetStageDraft();
+  };
+
+  const startEditStage = (stg: any, idx: number) => {
+    setEditingStageIdx(idx);
+    setNewStageName(stg.name || '');
+    setNewStageEmployeeId(stg.employee_id || null);
+    setNewStageEmployeeName(stg.employee_name || '');
+    setNewStagePost(stg.post || stg.role || '');
+    setNewStagePostId(stg.post_id || null);
+    setNewStageActionPerformed(stg.action_performed || stg.description || '');
+    setNewStageAllowedButtons(stg.allowed_buttons?.length ? [...stg.allowed_buttons] : [...ALL_BTN_KEYS]);
   };
 
   const removeStageFromSelected = (idx: number) => {
@@ -233,28 +404,115 @@ export default function TasksScreen() {
     const updated = (selectedService.stages || []).filter((_: any, i: number) => i !== idx);
     setSelectedService({
       ...selectedService,
-      stages: updated.map((s: any, i: number) => ({ ...s, order: i }))
+      stages: updated.map((s: any, i: number) => ({ ...s, order: i })),
     });
+    if (editingStageIdx === idx) resetStageDraft();
+  };
+
+  // Admin Button Control Panel per-user toggle helpers
+  const getEffectivePermMapForTarget = (): Record<string, string[]> => {
+    if (!selectedService) return {};
+    if (permTargetStageIdx === 'workflow') {
+      return selectedService.user_button_permissions || {};
+    }
+    const stg = (selectedService.stages || [])[permTargetStageIdx];
+    return (stg && stg.button_permissions) || {};
+  };
+
+  const toggleUserWorkflowButton = (uid: string, btnKey: string) => {
+    if (!selectedService || !uid) return;
+    const currMap = { ...getEffectivePermMapForTarget() };
+    const currList = currMap[uid] !== undefined ? [...currMap[uid]] : [...ALL_BTN_KEYS];
+    const nextList = currList.includes(btnKey)
+      ? currList.filter(b => b !== btnKey)
+      : [...currList, btnKey];
+    currMap[uid] = nextList;
+
+    if (permTargetStageIdx === 'workflow') {
+      setSelectedService({ ...selectedService, user_button_permissions: currMap });
+    } else {
+      const stages = [...(selectedService.stages || [])];
+      if (stages[permTargetStageIdx]) {
+        stages[permTargetStageIdx] = { ...stages[permTargetStageIdx], button_permissions: currMap };
+        setSelectedService({ ...selectedService, stages });
+      }
+    }
+  };
+
+  const clearUserWorkflowOverride = (uid: string) => {
+    if (!selectedService || !uid) return;
+    const currMap = { ...getEffectivePermMapForTarget() };
+    delete currMap[uid];
+    if (permTargetStageIdx === 'workflow') {
+      setSelectedService({ ...selectedService, user_button_permissions: currMap });
+    } else {
+      const stages = [...(selectedService.stages || [])];
+      if (stages[permTargetStageIdx]) {
+        stages[permTargetStageIdx] = { ...stages[permTargetStageIdx], button_permissions: currMap };
+        setSelectedService({ ...selectedService, stages });
+      }
+    }
   };
 
   const saveSelectedWorkflow = async () => {
     if (!selectedService) return;
     setSavingWorkflow(true);
     try {
-      await api.saveServiceWorkflow({
+      const saved = await api.saveServiceWorkflow({
+        id: selectedService.id,
         service_id: selectedService.service_id,
         service_name: selectedService.service_name,
-        stages: selectedService.stages || []
+        linked_services: selectedService.linked_services || [],
+        service_names: selectedService.service_names || [selectedService.service_name],
+        stages: selectedService.stages || [],
+        user_button_permissions: selectedService.user_button_permissions || {},
       });
       notify('Saved', `Workflow for ${selectedService.service_name} updated successfully!`);
       const list = await api.getServiceWorkflows();
       setWorkflows(list || []);
+      const refreshed = (list || []).find((w: any) => w.id === saved.id) || saved;
+      setSelectedService(refreshed);
     } catch (e: any) {
-      Alert.alert('Save Failed', e?.message || 'Try again');
+      notify('Save Failed', e?.message || 'Try again');
     } finally {
       setSavingWorkflow(false);
     }
   };
+
+  const deleteSelectedWorkflow = async () => {
+    if (!selectedService || !selectedService.id) return;
+    const ok = await confirm('Delete Workflow?', `Delete workflow template for "${selectedService.service_name}"?`, { confirmText: 'Delete', destructive: true });
+    if (!ok) return;
+    try {
+      await api.deleteServiceWorkflow(selectedService.id);
+      const list = await api.getServiceWorkflows();
+      setWorkflows(list || []);
+      setSelectedService(list && list.length > 0 ? list[0] : null);
+      notify('Deleted', 'Workflow deleted.');
+    } catch (e: any) {
+      notify('Delete Failed', e?.message || 'Try again');
+    }
+  };
+
+  const filteredStageStaff = useMemo(() => {
+    if (!stageEmpSearch.trim()) return wfStaffOptions;
+    const q = stageEmpSearch.trim().toLowerCase();
+    return wfStaffOptions.filter(s =>
+      (s.name && s.name.toLowerCase().includes(q)) ||
+      (s.post && s.post.toLowerCase().includes(q))
+    );
+  }, [wfStaffOptions, stageEmpSearch]);
+
+  const filteredPermUsers = useMemo(() => {
+    const activeUsers = wfStaffOptions.filter(s => !!s.user_id);
+    if (!permUserSearch.trim()) return activeUsers;
+    const q = permUserSearch.trim().toLowerCase();
+    return activeUsers.filter(s =>
+      (s.name && s.name.toLowerCase().includes(q)) ||
+      (s.post && s.post.toLowerCase().includes(q)) ||
+      (s.role && s.role.toLowerCase().includes(q))
+    );
+  }, [wfStaffOptions, permUserSearch]);
 
   if (!canViewPaymentFollowup && !canViewTaskFollowup) {
     return (
@@ -302,7 +560,7 @@ export default function TasksScreen() {
                 <Ionicons name="clipboard-outline" size={17} color="#FFF" />
                 <Text style={styles.customerQueueBtnText}>Customer Requests</Text>
               </Pressable>
-              {canWriteTaskFollowup && activeTab === 'task_followup' ? (
+              {(canWriteTaskFollowup || isAdmin) && activeTab === 'task_followup' ? (
                 <Pressable testID="btn-service-workflows" style={styles.workflowConfigBtn} onPress={openWorkflowConfig}>
                   <Ionicons name="git-network-outline" size={18} color="#FFF" />
                   <Text style={styles.workflowConfigBtnText}>Workflows</Text>
@@ -372,24 +630,31 @@ export default function TasksScreen() {
         </View>
       )}
 
-      {/* Filter Chips */}
+      {/* Filter Chips - Fixed non-shrinking wrapper so All / TODO / DOING / DONE never clip or hide */}
       {!selectMode && (
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
-          {(activeTab === 'payment_followup' ? PAYMENT_STATUSES : TASK_STATUSES).map(s => {
-            const label = s === 'all' ? 'All' :
-                          s === 'pending_dues' ? 'Pending Dues' :
-                          s === 'cleared' ? 'Cleared' : s.toUpperCase();
-            return (
-              <Chip
-                key={s}
-                label={label}
-                selected={filter === s}
-                onPress={() => setFilter(s)}
-                testID={`filter-${s}`}
-              />
-            );
-          })}
-        </ScrollView>
+        <View style={styles.filterBarWrapper}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flexGrow: 0, flexShrink: 0 }}
+            contentContainerStyle={styles.chipsRow}
+          >
+            {(activeTab === 'payment_followup' ? PAYMENT_STATUSES : TASK_STATUSES).map(s => {
+              const label = s === 'all' ? 'All' :
+                            s === 'pending_dues' ? 'Pending Dues' :
+                            s === 'cleared' ? 'Cleared' : s.toUpperCase();
+              return (
+                <Chip
+                  key={s}
+                  label={label}
+                  selected={filter === s}
+                  onPress={() => setFilter(s)}
+                  testID={`filter-${s}`}
+                />
+              );
+            })}
+          </ScrollView>
+        </View>
       )}
 
       {/* Task List */}
@@ -419,6 +684,7 @@ export default function TasksScreen() {
       ) : (
         <FlatList
           testID="task-list"
+          style={{ flex: 1 }}
           data={filtered}
           keyExtractor={(i) => i.id}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await load(); setRefreshing(false); }} />}
@@ -430,6 +696,7 @@ export default function TasksScreen() {
             const progress = stagesLen > 0 ? Math.max(0, (idx + 1) / stagesLen) : 0;
             const isSelected = !!selected[item.id];
             const hasDues = (item.dues_amount || 0) > 0;
+            const multiServices: any[] = item.service_items || [];
 
             return (
               <Pressable
@@ -455,6 +722,11 @@ export default function TasksScreen() {
                         <Text style={[styles.taskNo, isPay && { color: '#B45309' }]}>
                           {item.task_id || item.task_no || 'TSK'}
                         </Text>
+                        {item.voucher_no ? (
+                          <View style={[styles.serviceTag, { backgroundColor: '#EEF2FF' }]}>
+                            <Text style={[styles.serviceTagText, { color: '#4338CA' }]}>Voucher: {item.voucher_no}</Text>
+                          </View>
+                        ) : null}
                         {item.service_name || item.task_type_name ? (
                           <View style={styles.serviceTag}>
                             <Text style={styles.serviceTagText}>{item.service_name || item.task_type_name}</Text>
@@ -463,6 +735,28 @@ export default function TasksScreen() {
                       </View>
 
                       <Text style={styles.title} numberOfLines={2}>{item.title}</Text>
+
+                      {/* Multi-service chips if voucher has multiple services under 1 Task */}
+                      {!isPay && multiServices.length > 1 && (
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                          {multiServices.map((si: any, siIdx: number) => {
+                            const isMine = si.task_leader_id === user?.user_id || si.abm_id === user?.user_id;
+                            return (
+                              <View
+                                key={siIdx}
+                                style={[
+                                  styles.multiSvcPill,
+                                  isMine && { backgroundColor: '#DBEAFE', borderColor: '#93C5FD' }
+                                ]}
+                              >
+                                <Text style={[styles.multiSvcPillText, isMine && { color: '#1D4ED8' }]}>
+                                  {siIdx + 1}. {si.service_name}{si.task_leader_name ? ` → ${si.task_leader_name}` : ''}
+                                </Text>
+                              </View>
+                            );
+                          })}
+                        </View>
+                      )}
 
                       {/* Customer / Party details */}
                       {item.customer_name ? (
@@ -473,8 +767,8 @@ export default function TasksScreen() {
                         </View>
                       ) : null}
 
-                      {/* Assigned Employee (Fixed for chat / follow-up) */}
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 3 }}>
+                      {/* Assigned Employee / Task Leader */}
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 3, flexWrap: 'wrap' }}>
                         <Ionicons name="person-circle-outline" size={14} color={colors.brandPrimary} />
                         <Text style={styles.assigneeText}>
                           {item.assigned_name || item.assignee_name || 'Unassigned'}
@@ -506,7 +800,7 @@ export default function TasksScreen() {
                     </View>
                   )}
 
-                  {/* Amounts Row (Strict formatting Display as: ₹<amount>) */}
+                  {/* Amounts Row */}
                   {((item.total_amount || 0) > 0 || (item.dues_amount || 0) > 0 || isPay) && (
                     <View style={styles.amountBar}>
                       <View style={styles.amountPill}>
@@ -526,7 +820,7 @@ export default function TasksScreen() {
                     </View>
                   )}
 
-                  {/* Action Bar: Online Chat Button + Stage Transitions + Admin Controls */}
+                  {/* Action Bar */}
                   <View style={styles.bottomRow}>
                     <View style={[styles.priority, {
                       backgroundColor: item.priority === 'high' ? colors.error + '20' : item.priority === 'low' ? colors.success + '20' : colors.warning + '20'
@@ -540,7 +834,6 @@ export default function TasksScreen() {
                       </Text>
                     </View>
 
-                    {/* Online Chat Button - User requested chat option replacing comment */}
                     <Pressable
                       testID={`chat-${item.id}`}
                       style={[styles.chatBtn, isPay ? styles.chatBtnPay : styles.chatBtnTask]}
@@ -663,7 +956,7 @@ export default function TasksScreen() {
                 ['todo', 'doing', 'done'].map(st => (
                   <Pressable
                     key={st}
-                    onPress={() => handleBulkAction('move_stage', { stage: st })}
+                    onPress={() => handleBulkAction('move_stage', { stage_id: st, stage_name: st.toUpperCase() })}
                     style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14, borderRadius: radius.md, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' }}
                   >
                     <Text style={{ fontSize: 14, fontWeight: '700', color: colors.onSurface }}>
@@ -698,7 +991,7 @@ export default function TasksScreen() {
               {bulkModal === 'assign' && (
                 <>
                   <Pressable
-                    onPress={() => handleBulkAction('assign', { assigned_to: null, assigned_name: 'Unassigned' })}
+                    onPress={() => handleBulkAction('assign', { assignee_id: null, assignee_name: 'Unassigned' })}
                     style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14, borderRadius: radius.md, backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA' }}
                   >
                     <Text style={{ fontSize: 14, fontWeight: '700', color: colors.error }}>Unassign (Clear Assignee)</Text>
@@ -707,15 +1000,15 @@ export default function TasksScreen() {
                   {staffList.length === 0 ? (
                     <Text style={{ textAlign: 'center', color: colors.muted, marginVertical: 20 }}>No staff members available</Text>
                   ) : (
-                    staffList.map(s => (
+                    staffList.map((s, idx) => (
                       <Pressable
-                        key={s.id || s.user_id}
-                        onPress={() => handleBulkAction('assign', { assigned_to: s.id || s.user_id, assigned_name: s.name })}
+                        key={s.user_id || s.id || idx}
+                        onPress={() => handleBulkAction('assign', { assignee_id: s.user_id || s.id, assignee_name: s.name })}
                         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 12, borderRadius: radius.md, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' }}
                       >
                         <View>
                           <Text style={{ fontSize: 14, fontWeight: '700', color: colors.onSurface }}>{s.name}</Text>
-                          <Text style={{ fontSize: 11, color: colors.muted }}>{s.designation || s.role || 'Staff'}</Text>
+                          <Text style={{ fontSize: 11, color: colors.muted }}>{s.post || s.designation || s.role || 'Staff'}</Text>
                         </View>
                         <Ionicons name="person-add-outline" size={18} color={colors.brandPrimary} />
                       </Pressable>
@@ -730,85 +1023,504 @@ export default function TasksScreen() {
         </View>
       </Modal>
 
-      {/* Admin Service Workflow Configuration Modal */}
+      {/* ===================================================================== */}
+      {/* UPGRADED ADMIN SERVICE WORKFLOW CHART ENGINE MODAL                    */}
+      {/* ===================================================================== */}
       <Modal visible={workflowModal} animationType="slide" transparent onRequestClose={() => setWorkflowModal(false)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.wfModalCard}>
             <View style={styles.wfModalHeader}>
-              <View>
+              <View style={{ flex: 1 }}>
                 <Text style={styles.wfModalTitle}>Service Workflow Chart Engine</Text>
-                <Text style={styles.wfModalSubtitle}>Har Service ke liye custom workflow stages define karein</Text>
+                <Text style={styles.wfModalSubtitle}>Multiple services, stages with Employee / Post / Action & Admin User Button Control</Text>
               </View>
-              <Pressable onPress={() => setWorkflowModal(false)} hitSlop={10}>
-                <Ionicons name="close" size={24} color={colors.onSurface} />
-              </Pressable>
+              <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                {isAdmin && (
+                  <Pressable
+                    onPress={() => setShowAddWfService(!showAddWfService)}
+                    style={styles.wfAddServiceBtn}
+                    testID="btn-wf-add-service"
+                  >
+                    <Ionicons name="add-circle-outline" size={16} color="#FFF" />
+                    <Text style={styles.wfAddServiceBtnText}>+ Add Service</Text>
+                  </Pressable>
+                )}
+                <Pressable onPress={() => setWorkflowModal(false)} hitSlop={10}>
+                  <Ionicons name="close" size={24} color={colors.onSurface} />
+                </Pressable>
+              </View>
             </View>
 
             {loadingWorkflows ? (
               <ActivityIndicator size="large" color={colors.brandPrimary} style={{ marginVertical: 40 }} />
             ) : (
               <View style={{ flex: 1 }}>
-                {/* Horizontal Service Selector */}
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.wfServiceRow}>
-                  {workflows.map((wf) => (
-                    <Pressable
-                      key={wf.id || wf.service_name}
-                      onPress={() => setSelectedService(wf)}
-                      style={[styles.wfServiceChip, selectedService?.service_name === wf.service_name && styles.wfServiceChipActive]}
-                    >
-                      <Text style={[styles.wfServiceChipText, selectedService?.service_name === wf.service_name && { color: '#FFF' }]}>
-                        {wf.service_name}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </ScrollView>
-
-                {/* Stages List for Selected Service */}
-                {selectedService && (
-                  <ScrollView style={{ flex: 1, padding: spacing.md }}>
-                    <Text style={styles.sectionHeader}>
-                      {selectedService.service_name} — Defined Workflow Stages:
+                {/* Add New Service to Workflow Engine Panel */}
+                {showAddWfService && (
+                  <View style={styles.wfNewServicePanel}>
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A', marginBottom: 6 }}>
+                      Add Workflow from Service Management or Custom Service Name:
                     </Text>
-
-                    <View style={{ gap: 8, marginTop: 8 }}>
-                      {(selectedService.stages || []).map((stg: any, sIdx: number) => (
-                        <View key={sIdx} style={styles.stageItemCard}>
-                          <View style={styles.stageNumCircle}>
-                            <Text style={styles.stageNumText}>{sIdx + 1}</Text>
-                          </View>
-                          <View style={{ flex: 1 }}>
-                            <Text style={styles.stageItemTitle}>{stg.name}</Text>
-                            <Text style={styles.stageItemRole}>Required Role: {stg.role || 'Any'}</Text>
-                            {stg.description ? <Text style={styles.stageItemDesc}>{stg.description}</Text> : null}
-                          </View>
-                          <Pressable onPress={() => removeStageFromSelected(sIdx)} hitSlop={8} style={{ padding: 4 }}>
-                            <Ionicons name="trash-outline" size={18} color={colors.error} />
-                          </Pressable>
-                        </View>
+                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginBottom: 8 }}>
+                      {catalogServices.map(svc => (
+                        <Pressable
+                          key={svc.id}
+                          style={styles.catalogPickChip}
+                          onPress={() => handleCreateNewServiceWorkflow(svc.name, svc.id)}
+                        >
+                          <Ionicons name="add" size={13} color={colors.brandPrimary} />
+                          <Text style={styles.catalogPickChipText}>{svc.name}</Text>
+                        </Pressable>
                       ))}
+                    </ScrollView>
+                    <View style={{ flexDirection: 'row', gap: 8 }}>
+                      <TextInput
+                        style={[styles.input, { flex: 1 }]}
+                        placeholder="Or type custom service workflow name..."
+                        value={newWfServiceName}
+                        onChangeText={setNewWfServiceName}
+                      />
+                      <Pressable
+                        onPress={() => handleCreateNewServiceWorkflow(newWfServiceName)}
+                        style={styles.addStageBtn}
+                      >
+                        <Text style={{ color: '#FFF', fontWeight: '800', fontSize: 12 }}>Create</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+
+                {/* Fixed-height Horizontal Service Selector (No more giant vertical ovals!) */}
+                <View style={styles.wfServiceBarWrapper}>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={{ flexGrow: 0, flexShrink: 0 }}
+                    contentContainerStyle={styles.wfServiceRow}
+                  >
+                    {workflows.map((wf, wIdx) => {
+                      const active = selectedService?.service_name === wf.service_name;
+                      const linkedCnt = (wf.linked_services || []).length;
+                      return (
+                        <Pressable
+                          key={wf.id || wf.service_name || wIdx}
+                          onPress={() => handleSelectWorkflow(wf)}
+                          style={[styles.wfServiceChip, active && styles.wfServiceChipActive]}
+                        >
+                          <Text style={[styles.wfServiceChipText, active && { color: '#FFF' }]}>
+                            {wf.service_name}{linkedCnt > 0 ? ` (+${linkedCnt})` : ''}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                {/* Selected Workflow Editor */}
+                {selectedService && (
+                  <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: spacing.md, gap: 14 }}>
+                    {/* Multiple Services Linking Bar */}
+                    <View style={styles.linkedServicesBox}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.sectionHeader}>
+                            {selectedService.service_name}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: colors.muted }}>
+                            Linked Services: {(selectedService.service_names || [selectedService.service_name]).join(', ')}
+                          </Text>
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: 6 }}>
+                          {isAdmin && (
+                            <Pressable
+                              onPress={() => setShowLinkMultiServices(!showLinkMultiServices)}
+                              style={styles.linkMultiBtn}
+                            >
+                              <Ionicons name="layers-outline" size={14} color={colors.brandPrimary} />
+                              <Text style={styles.linkMultiBtnText}>Link Multiple Services</Text>
+                            </Pressable>
+                          )}
+                          {isAdmin && selectedService.id && (
+                            <Pressable onPress={deleteSelectedWorkflow} style={[styles.miniActBtn, { backgroundColor: '#FEE2E2' }]}>
+                              <Ionicons name="trash-outline" size={15} color={colors.error} />
+                            </Pressable>
+                          )}
+                        </View>
+                      </View>
+
+                      {showLinkMultiServices && (
+                        <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#334155', marginBottom: 6 }}>
+                            Select multiple services that will follow this same workflow:
+                          </Text>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                            {catalogServices.map(svc => {
+                              const isLinked = (selectedService.linked_services || []).some((ls: any) => ls.service_name === svc.name) ||
+                                selectedService.service_name === svc.name;
+                              return (
+                                <Pressable
+                                  key={svc.id}
+                                  onPress={() => toggleLinkedServiceOnSelected(svc)}
+                                  style={[styles.multiLinkChip, isLinked && styles.multiLinkChipActive]}
+                                >
+                                  <Ionicons
+                                    name={isLinked ? 'checkbox' : 'square-outline'}
+                                    size={14}
+                                    color={isLinked ? '#FFF' : colors.muted}
+                                  />
+                                  <Text style={[styles.multiLinkChipText, isLinked && { color: '#FFF' }]}>
+                                    {svc.name}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )}
                     </View>
 
-                    {/* Add Stage Row */}
+                    {/* Defined Workflow Stages List */}
+                    <View style={{ gap: 8 }}>
+                      <Text style={styles.sectionHeader}>
+                        Defined Workflow Stages ({(selectedService.stages || []).length})
+                      </Text>
+
+                      {(selectedService.stages || []).map((stg: any, sIdx: number) => {
+                        const allowedList: string[] = stg.allowed_buttons || ALL_BTN_KEYS;
+                        const stageUserPermsCount = Object.keys(stg.button_permissions || {}).length;
+                        return (
+                          <View key={sIdx} style={[styles.stageItemCard, editingStageIdx === sIdx && { borderColor: colors.brandPrimary, borderWidth: 2 }]}>
+                            <View style={styles.stageNumCircle}>
+                              <Text style={styles.stageNumText}>{sIdx + 1}</Text>
+                            </View>
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={styles.stageItemTitle}>{stg.name}</Text>
+                              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                                {stg.employee_name ? (
+                                  <Text style={styles.stageItemMeta}>
+                                    Employee: <Text style={{ fontWeight: '800', color: '#0F172A' }}>{stg.employee_name}</Text>
+                                  </Text>
+                                ) : null}
+                                <Text style={styles.stageItemRole}>
+                                  Post: {stg.post || stg.role || 'Staff'}
+                                </Text>
+                              </View>
+                              {(stg.action_performed || stg.description) ? (
+                                <Text style={styles.stageItemDesc}>
+                                  Action Performed: {stg.action_performed || stg.description}
+                                </Text>
+                              ) : null}
+                              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                                {WORKFLOW_BUTTONS.filter(b => allowedList.includes(b.key)).map(b => (
+                                  <View key={b.key} style={[styles.stageBtnTag, { borderColor: b.color + '40', backgroundColor: b.color + '12' }]}>
+                                    <Text style={[styles.stageBtnTagText, { color: b.color }]}>{b.label}</Text>
+                                  </View>
+                                ))}
+                                {stageUserPermsCount > 0 && (
+                                  <View style={[styles.stageBtnTag, { borderColor: '#7C3AED40', backgroundColor: '#F3E8FF' }]}>
+                                    <Text style={[styles.stageBtnTagText, { color: '#7C3AED' }]}>{stageUserPermsCount} User Custom Rules</Text>
+                                  </View>
+                                )}
+                              </View>
+                            </View>
+                            <View style={{ flexDirection: 'row', gap: 6 }}>
+                              <Pressable
+                                onPress={() => startEditStage(stg, sIdx)}
+                                style={[styles.miniActBtn, { backgroundColor: '#EFF6FF' }]}
+                                accessibilityLabel="Edit Stage"
+                              >
+                                <Ionicons name="pencil" size={15} color={colors.brandPrimary} />
+                              </Pressable>
+                              <Pressable
+                                onPress={() => { setPermTargetStageIdx(sIdx); }}
+                                style={[styles.miniActBtn, { backgroundColor: '#F3E8FF' }]}
+                                accessibilityLabel="Stage Button Permissions"
+                              >
+                                <Ionicons name="shield-checkmark" size={15} color="#7C3AED" />
+                              </Pressable>
+                              <Pressable
+                                onPress={() => removeStageFromSelected(sIdx)}
+                                style={[styles.miniActBtn, { backgroundColor: '#FEF2F2' }]}
+                                accessibilityLabel="Delete Stage"
+                              >
+                                <Ionicons name="trash-outline" size={15} color={colors.error} />
+                              </Pressable>
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+
+                    {/* Add / Edit Stage Form */}
                     <View style={styles.addStageBox}>
-                      <Text style={{ fontWeight: '700', fontSize: 13, color: colors.onSurface }}>+ Add New Stage to Workflow</Text>
-                      <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={{ fontWeight: '800', fontSize: 13, color: colors.onSurface }}>
+                          {editingStageIdx !== null ? `Edit Stage #${editingStageIdx + 1}` : '+ Add New Stage to Workflow'}
+                        </Text>
+                        {editingStageIdx !== null && (
+                          <Pressable onPress={resetStageDraft}>
+                            <Text style={{ fontSize: 11, fontWeight: '700', color: colors.error }}>Cancel Edit</Text>
+                          </Pressable>
+                        )}
+                      </View>
+
+                      <View style={{ gap: 8, marginTop: 8 }}>
                         <TextInput
-                          style={[styles.input, { flex: 2 }]}
-                          placeholder="Stage name (e.g. Document Verification)"
+                          style={styles.input}
+                          placeholder="Stage Name * (e.g. Document Verification)"
                           value={newStageName}
                           onChangeText={setNewStageName}
                         />
+
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <Pressable
+                            onPress={() => { setShowStageEmpPicker(!showStageEmpPicker); setShowStagePostPicker(false); }}
+                            style={[styles.input, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}
+                          >
+                            <Text style={{ fontSize: 12, color: newStageEmployeeName ? colors.onSurface : colors.muted }} numberOfLines={1}>
+                              {newStageEmployeeName || 'Select Employee'}
+                            </Text>
+                            <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                          </Pressable>
+
+                          <Pressable
+                            onPress={() => { setShowStagePostPicker(!showStagePostPicker); setShowStageEmpPicker(false); }}
+                            style={[styles.input, { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]}
+                          >
+                            <Text style={{ fontSize: 12, color: newStagePost ? colors.onSurface : colors.muted }} numberOfLines={1}>
+                              {newStagePost || 'Select Post'}
+                            </Text>
+                            <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                          </Pressable>
+                        </View>
+
+                        {showStageEmpPicker && (
+                          <View style={styles.inlineDropdown}>
+                            <TextInput
+                              style={styles.dropdownSearchInput}
+                              placeholder="Search employee name / post..."
+                              value={stageEmpSearch}
+                              onChangeText={setStageEmpSearch}
+                            />
+                            <ScrollView style={{ maxHeight: 140 }} nestedScrollEnabled>
+                              {filteredStageStaff.map((st, idx) => (
+                                <Pressable
+                                  key={st.user_id || st.employee_id || idx}
+                                  style={styles.dropdownRow}
+                                  onPress={() => {
+                                    setNewStageEmployeeId(st.user_id || st.employee_id || null);
+                                    setNewStageEmployeeName(st.name);
+                                    setNewStagePost(st.post || '');
+                                    setNewStagePostId(st.post_id || null);
+                                    setShowStageEmpPicker(false);
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 12, fontWeight: '700', color: colors.onSurface }}>{st.name}</Text>
+                                  <Text style={{ fontSize: 10, color: colors.muted }}>{st.post}</Text>
+                                </Pressable>
+                              ))}
+                            </ScrollView>
+                          </View>
+                        )}
+
+                        {showStagePostPicker && (
+                          <View style={styles.inlineDropdown}>
+                            <ScrollView style={{ maxHeight: 130 }} nestedScrollEnabled>
+                              {wfPostOptions.map((p: any) => (
+                                <Pressable
+                                  key={p.id || p.post_id}
+                                  style={styles.dropdownRow}
+                                  onPress={() => {
+                                    setNewStagePost(p.title);
+                                    setNewStagePostId(p.post_id || p.id);
+                                    setShowStagePostPicker(false);
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 12, fontWeight: '700', color: colors.onSurface }}>{p.title}</Text>
+                                  <Text style={{ fontSize: 10, color: colors.muted }}>{p.department}</Text>
+                                </Pressable>
+                              ))}
+                            </ScrollView>
+                          </View>
+                        )}
+
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          <TextInput
+                            style={[styles.input, { flex: 1 }]}
+                            placeholder="Post (editable, e.g. DEO / Manager)"
+                            value={newStagePost}
+                            onChangeText={setNewStagePost}
+                          />
+                        </View>
+
                         <TextInput
-                          style={[styles.input, { flex: 1 }]}
-                          placeholder="Role (DEO/Accountant/Manager/Admin)"
-                          value={newStageRole}
-                          onChangeText={setNewStageRole}
+                          style={styles.input}
+                          placeholder="Action Performed by Employee (e.g. Verify KYC & upload documents)"
+                          value={newStageActionPerformed}
+                          onChangeText={setNewStageActionPerformed}
                         />
-                        <Pressable onPress={addStageToSelected} style={styles.addStageBtn}>
-                          <Ionicons name="add" size={20} color="#FFF" />
+
+                        {/* Action Buttons Enabled on Stage */}
+                        <View>
+                          <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569', marginBottom: 4 }}>
+                            Stage Action Buttons (Enable / Disable):
+                          </Text>
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                            {WORKFLOW_BUTTONS.map(b => {
+                              const active = newStageAllowedButtons.includes(b.key);
+                              return (
+                                <Pressable
+                                  key={b.key}
+                                  onPress={() => toggleStageAllowedButton(b.key)}
+                                  style={[
+                                    styles.btnToggleChip,
+                                    active
+                                      ? { backgroundColor: b.color, borderColor: b.color }
+                                      : { backgroundColor: '#FFF', borderColor: '#CBD5E1' }
+                                  ]}
+                                >
+                                  <Ionicons
+                                    name={active ? 'checkmark-circle' : 'ellipse-outline'}
+                                    size={13}
+                                    color={active ? '#FFF' : colors.muted}
+                                  />
+                                  <Text style={{ fontSize: 11, fontWeight: '700', color: active ? '#FFF' : colors.muted }}>
+                                    {b.label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        <Pressable onPress={saveStageToSelected} style={styles.saveStageFullBtn}>
+                          <Ionicons name={editingStageIdx !== null ? 'checkmark-done' : 'add-circle'} size={18} color="#FFF" />
+                          <Text style={{ color: '#FFF', fontWeight: '800', fontSize: 13 }}>
+                            {editingStageIdx !== null ? 'Update Stage' : 'Add Stage to Workflow'}
+                          </Text>
                         </Pressable>
                       </View>
                     </View>
+
+                    {/* ============================================================= */}
+                    {/* ADMIN PANEL: PER-USER BUTTON ACCESS CONTROL COMMAND           */}
+                    {/* ============================================================= */}
+                    {isAdmin && (
+                      <View style={styles.adminBtnControlBox}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                          <Ionicons name="shield-checkmark" size={18} color="#7C3AED" />
+                          <Text style={{ fontSize: 13, fontWeight: '900', color: '#4C1D95' }}>
+                            Admin Command: User Button Control
+                          </Text>
+                        </View>
+                        <Text style={{ fontSize: 11, color: '#6D28D9', marginBottom: 8 }}>
+                          Decide which user gets control of Send Next Level, Back Previous Level, Finish, Reopen, Edit, Delete, Update buttons.
+                        </Text>
+
+                        {/* Scope selector: Whole Workflow vs Specific Stage */}
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginBottom: 8 }}>
+                          <Pressable
+                            onPress={() => setPermTargetStageIdx('workflow')}
+                            style={[styles.scopeChip, permTargetStageIdx === 'workflow' && styles.scopeChipActive]}
+                          >
+                            <Text style={[styles.scopeChipText, permTargetStageIdx === 'workflow' && { color: '#FFF' }]}>
+                              All Stages (Default for User)
+                            </Text>
+                          </Pressable>
+                          {(selectedService.stages || []).map((st: any, sIdx: number) => (
+                            <Pressable
+                              key={sIdx}
+                              onPress={() => setPermTargetStageIdx(sIdx)}
+                              style={[styles.scopeChip, permTargetStageIdx === sIdx && styles.scopeChipActive]}
+                            >
+                              <Text style={[styles.scopeChipText, permTargetStageIdx === sIdx && { color: '#FFF' }]}>
+                                Stage {sIdx + 1}: {st.name}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </ScrollView>
+
+                        {/* Search User to Configure */}
+                        <TextInput
+                          style={[styles.input, { marginBottom: 6 }]}
+                          placeholder="Search user to configure button permissions..."
+                          value={permUserSearch}
+                          onChangeText={setPermUserSearch}
+                        />
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginBottom: 10 }}>
+                          {filteredPermUsers.map(u => {
+                            const selectedU = permUserId === u.user_id;
+                            const hasOverride = u.user_id in getEffectivePermMapForTarget();
+                            return (
+                              <Pressable
+                                key={u.user_id}
+                                onPress={() => setPermUserId(u.user_id)}
+                                style={[
+                                  styles.userPickChip,
+                                  selectedU && styles.userPickChipActive,
+                                  hasOverride && !selectedU && { borderColor: '#7C3AED', backgroundColor: '#F3E8FF' }
+                                ]}
+                              >
+                                <Text style={[styles.userPickChipText, selectedU && { color: '#FFF' }]}>
+                                  {u.name} ({u.post || u.role}){hasOverride ? ' ★' : ''}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </ScrollView>
+
+                        {/* Selected User Button Switches */}
+                        {permUserId ? (() => {
+                          const targetUser = wfStaffOptions.find(u => u.user_id === permUserId);
+                          const permMap = getEffectivePermMapForTarget();
+                          const userAllowed = permMap[permUserId] !== undefined ? permMap[permUserId] : ALL_BTN_KEYS;
+                          return (
+                            <View style={styles.userPermCard}>
+                              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                                <Text style={{ fontSize: 12, fontWeight: '800', color: '#0F172A' }}>
+                                  Button Access for: {targetUser?.name || permUserId}
+                                </Text>
+                                {permMap[permUserId] !== undefined && (
+                                  <Pressable onPress={() => clearUserWorkflowOverride(permUserId)}>
+                                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.error }}>Reset Default</Text>
+                                  </Pressable>
+                                )}
+                              </View>
+                              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                                {WORKFLOW_BUTTONS.map(b => {
+                                  const granted = userAllowed.includes(b.key);
+                                  return (
+                                    <Pressable
+                                      key={b.key}
+                                      onPress={() => toggleUserWorkflowButton(permUserId, b.key)}
+                                      style={[
+                                        styles.btnToggleChip,
+                                        granted
+                                          ? { backgroundColor: b.color, borderColor: b.color }
+                                          : { backgroundColor: '#FFF', borderColor: '#CBD5E1' }
+                                      ]}
+                                    >
+                                      <Ionicons
+                                        name={granted ? 'checkmark-circle' : 'close-circle-outline'}
+                                        size={14}
+                                        color={granted ? '#FFF' : '#94A3B8'}
+                                      />
+                                      <Text style={{ fontSize: 11, fontWeight: '700', color: granted ? '#FFF' : '#64748B' }}>
+                                        {b.label}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            </View>
+                          );
+                        })() : (
+                          <Text style={{ fontSize: 11, color: colors.muted, fontStyle: 'italic' }}>
+                            Tap any user above to customize their allowed action buttons.
+                          </Text>
+                        )}
+                      </View>
+                    )}
                   </ScrollView>
                 )}
 
@@ -833,7 +1545,7 @@ export default function TasksScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.surfaceSecondary },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: spacing.lg, paddingTop: spacing.md, paddingBottom: spacing.sm, gap: 12 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: spacing.lg, paddingTop: spacing.md, paddingBottom: spacing.sm, gap: 12, flexShrink: 0 },
   h1: { fontSize: font.xl, fontWeight: '900', color: colors.onSurface, letterSpacing: -0.5 },
   subTitle: { fontSize: font.xs, color: colors.muted, marginTop: 1 },
   addBtn: { width: 44, height: 44, borderRadius: 22, backgroundColor: colors.brandPrimary, alignItems: 'center', justifyContent: 'center' },
@@ -846,7 +1558,7 @@ const styles = StyleSheet.create({
   selBtnTxt: { color: colors.brandPrimary, fontWeight: '800', fontSize: 12 },
 
   // Two Part Segmented Control
-  segmentedContainer: { flexDirection: 'row', paddingHorizontal: spacing.lg, gap: 10, marginTop: 4, marginBottom: 4 },
+  segmentedContainer: { flexDirection: 'row', paddingHorizontal: spacing.lg, gap: 10, marginTop: 4, marginBottom: 4, flexShrink: 0 },
   segmentBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10, paddingHorizontal: 8, borderRadius: radius.lg, backgroundColor: '#FFF', borderWidth: 1.5, borderColor: '#E2E8F0' },
   segmentBtnActivePay: { borderColor: '#F59E0B', backgroundColor: '#FFFBEB' },
   segmentBtnActiveTask: { borderColor: colors.brandPrimary, backgroundColor: '#EFF6FF' },
@@ -856,6 +1568,8 @@ const styles = StyleSheet.create({
   segmentBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.pill },
   segmentBadgeText: { fontSize: 11, fontWeight: '800' },
 
+  // Fixed Filter Bar Container so All / TODO / DOING / DONE never clip
+  filterBarWrapper: { flexShrink: 0, flexGrow: 0, minHeight: 50, justifyContent: 'center' },
   chipsRow: { paddingHorizontal: spacing.lg, gap: spacing.sm, paddingVertical: spacing.sm, alignItems: 'center' },
 
   taskCard: { borderRadius: radius.lg, padding: spacing.md, backgroundColor: '#FFF' },
@@ -864,6 +1578,8 @@ const styles = StyleSheet.create({
   serviceTag: { backgroundColor: '#F1F5F9', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 },
   serviceTagText: { color: '#475569', fontSize: 11, fontWeight: '700' },
   title: { fontSize: font.base, fontWeight: '800', color: colors.onSurface, marginTop: 4 },
+  multiSvcPill: { paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' },
+  multiSvcPillText: { fontSize: 10, fontWeight: '700', color: '#334155' },
   customerName: { color: '#1E293B', fontWeight: '700', fontSize: 12 },
   assigneeText: { color: colors.brandPrimary, fontWeight: '700', fontSize: 12 },
   muted: { color: colors.muted, fontSize: 12 },
@@ -895,23 +1611,59 @@ const styles = StyleSheet.create({
 
   // Workflow Modal
   modalBackdrop: { flex: 1, backgroundColor: 'rgba(15,23,42,0.6)', justifyContent: 'center', padding: spacing.md },
-  wfModalCard: { backgroundColor: '#FFF', borderRadius: radius.xl, maxHeight: '90%', overflow: 'hidden', flex: 1 },
-  wfModalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: spacing.lg, borderBottomWidth: 1, borderBottomColor: colors.border },
+  wfModalCard: { backgroundColor: '#FFF', borderRadius: radius.xl, maxHeight: '92%', overflow: 'hidden', flex: 1 },
+  wfModalHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: spacing.lg, borderBottomWidth: 1, borderBottomColor: colors.border, gap: 10 },
   wfModalTitle: { fontSize: font.lg, fontWeight: '800', color: '#0F172A' },
   wfModalSubtitle: { fontSize: font.xs, color: colors.muted, marginTop: 2 },
-  wfServiceRow: { padding: spacing.md, gap: 8, borderBottomWidth: 1, borderBottomColor: colors.border },
-  wfServiceChip: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: '#F1F5F9' },
+  wfAddServiceBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.brandPrimary, paddingHorizontal: 10, paddingVertical: 7, borderRadius: radius.pill },
+  wfAddServiceBtnText: { color: '#FFF', fontWeight: '800', fontSize: 11 },
+  wfNewServicePanel: { padding: spacing.md, backgroundColor: '#EFF6FF', borderBottomWidth: 1, borderBottomColor: '#BFDBFE' },
+  catalogPickChip: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#FFF', borderWidth: 1, borderColor: '#BFDBFE', paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill },
+  catalogPickChipText: { fontSize: 11, fontWeight: '700', color: colors.brandPrimary },
+
+  wfServiceBarWrapper: { flexShrink: 0, flexGrow: 0, height: 54, justifyContent: 'center', borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: '#F8FAFC' },
+  wfServiceRow: { paddingHorizontal: spacing.md, gap: 8, alignItems: 'center' },
+  wfServiceChip: { paddingHorizontal: 14, paddingVertical: 7, height: 34, justifyContent: 'center', borderRadius: radius.pill, backgroundColor: '#E2E8F0' },
   wfServiceChipActive: { backgroundColor: colors.brandPrimary },
-  wfServiceChipText: { fontSize: 12, fontWeight: '700', color: '#475569' },
-  sectionHeader: { fontSize: 13, fontWeight: '800', color: '#0F172A', marginBottom: 6 },
-  stageItemCard: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 10, borderRadius: radius.md, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' },
-  stageNumCircle: { width: 26, height: 26, borderRadius: 13, backgroundColor: colors.brandPrimary, alignItems: 'center', justifyContent: 'center' },
+  wfServiceChipText: { fontSize: 12, fontWeight: '700', color: '#334155' },
+
+  linkedServicesBox: { padding: 10, borderRadius: radius.md, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' },
+  linkMultiBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#EFF6FF', paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm, borderWidth: 1, borderColor: '#BFDBFE' },
+  linkMultiBtnText: { fontSize: 11, fontWeight: '700', color: colors.brandPrimary },
+  multiLinkChip: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 9, paddingVertical: 5, borderRadius: radius.sm, backgroundColor: '#FFF', borderWidth: 1, borderColor: '#CBD5E1' },
+  multiLinkChipActive: { backgroundColor: colors.brandPrimary, borderColor: colors.brandPrimary },
+  multiLinkChipText: { fontSize: 11, fontWeight: '700', color: '#334155' },
+
+  sectionHeader: { fontSize: 13, fontWeight: '800', color: '#0F172A' },
+  stageItemCard: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, padding: 10, borderRadius: radius.md, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: '#E2E8F0' },
+  stageNumCircle: { width: 26, height: 26, borderRadius: 13, backgroundColor: colors.brandPrimary, alignItems: 'center', justifyContent: 'center', marginTop: 2 },
   stageNumText: { color: '#FFF', fontWeight: '800', fontSize: 12 },
   stageItemTitle: { fontSize: 13, fontWeight: '800', color: '#0F172A' },
+  stageItemMeta: { fontSize: 11, color: '#475569' },
   stageItemRole: { fontSize: 11, fontWeight: '700', color: colors.brandPrimary },
-  stageItemDesc: { fontSize: 11, color: colors.muted, marginTop: 2 },
-  addStageBox: { marginTop: spacing.md, padding: spacing.md, borderRadius: radius.md, backgroundColor: '#F1F5F9', gap: 4 },
-  input: { backgroundColor: '#FFF', borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 6, fontSize: 12 },
-  addStageBtn: { width: 36, height: 36, borderRadius: radius.md, backgroundColor: colors.brandPrimary, alignItems: 'center', justifyContent: 'center' },
+  stageItemDesc: { fontSize: 11, color: colors.muted, marginTop: 1 },
+  stageBtnTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, borderWidth: 1 },
+  stageBtnTagText: { fontSize: 9, fontWeight: '800' },
+  miniActBtn: { width: 28, height: 28, borderRadius: 6, alignItems: 'center', justifyContent: 'center' },
+
+  addStageBox: { padding: spacing.md, borderRadius: radius.md, backgroundColor: '#F1F5F9', borderWidth: 1, borderColor: '#E2E8F0' },
+  input: { backgroundColor: '#FFF', borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 8, fontSize: 12 },
+  addStageBtn: { paddingHorizontal: 14, height: 36, borderRadius: radius.md, backgroundColor: colors.brandPrimary, alignItems: 'center', justifyContent: 'center' },
+  saveStageFullBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: colors.brandPrimary, paddingVertical: 10, borderRadius: radius.md, marginTop: 4 },
+
+  inlineDropdown: { backgroundColor: '#FFF', borderWidth: 1, borderColor: colors.brandPrimary, borderRadius: radius.md, padding: 6 },
+  dropdownSearchInput: { backgroundColor: colors.surfaceSecondary, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 6, fontSize: 12, marginBottom: 4 },
+  dropdownRow: { paddingVertical: 7, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: '#F1F5F9' },
+  btnToggleChip: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 5, borderRadius: radius.sm, borderWidth: 1 },
+
+  adminBtnControlBox: { padding: spacing.md, borderRadius: radius.md, backgroundColor: '#F5F3FF', borderWidth: 1, borderColor: '#DDD6FE' },
+  scopeChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: '#FFF', borderWidth: 1, borderColor: '#DDD6FE' },
+  scopeChipActive: { backgroundColor: '#7C3AED', borderColor: '#7C3AED' },
+  scopeChipText: { fontSize: 11, fontWeight: '700', color: '#5B21B6' },
+  userPickChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: '#FFF', borderWidth: 1, borderColor: '#CBD5E1' },
+  userPickChipActive: { backgroundColor: '#4C1D95', borderColor: '#4C1D95' },
+  userPickChipText: { fontSize: 11, fontWeight: '700', color: '#334155' },
+  userPermCard: { backgroundColor: '#FFF', padding: 10, borderRadius: radius.md, borderWidth: 1, borderColor: '#DDD6FE' },
+
   wfModalFooter: { flexDirection: 'row', gap: 10, padding: spacing.md, borderTopWidth: 1, borderTopColor: colors.border },
 });

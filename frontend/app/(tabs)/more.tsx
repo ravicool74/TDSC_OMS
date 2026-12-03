@@ -99,6 +99,7 @@ export default function MoreScreen() {
     { key: 'attendance_settings', id: 'attendance_leaves', icon: 'time', label: 'Attendance Settings', route: '/attendance-settings', color: colors.info, testID: 'row-att-settings' },
   ].filter(r => canView(user, 'more', 'human_resources', r.key) || isMenuAllowed(user, r.id));
 
+  const isAdminRole = user?.role === 'super_admin' || user?.role === 'admin';
   const adminRows = [
     { key: 'admin_services', id: 'services', icon: 'grid', label: 'Customer Services Catalogue (Master)', route: '/admin/services', color: '#059669', testID: 'row-admin-services' },
     { key: 'branches', id: 'branches', icon: 'business', label: 'Branch Management', route: '/admin/branches', color: colors.brandSecondary, testID: 'row-branches' },
@@ -106,8 +107,12 @@ export default function MoreScreen() {
     { key: 'users', id: 'user_management', icon: 'person-add', label: 'System User Directory', route: '/admin/users', color: colors.brandPrimary, testID: 'row-users' },
     { key: 'roles', id: 'roles_permissions', icon: 'shield-checkmark', label: 'Roles & RBAC Matrix', route: '/admin/roles', color: colors.info, testID: 'row-roles' },
     { key: 'audit_logs', id: 'audit_logs', icon: 'finger-print', label: 'Security Audit Trail', route: '/admin/audit-logs', color: colors.error, testID: 'row-audit' },
+    { key: 'user_activity', id: 'user_activity', icon: 'pulse', label: 'User Activity', route: '/admin/user-activity', color: '#0EA5E9', testID: 'row-user-activity' },
     { key: 'settings', id: 'settings', icon: 'settings', label: 'System Settings & Backup', route: '/admin/settings', color: colors.muted, testID: 'row-settings' },
-  ].filter(r => canView(user, 'more', 'enterprise_administration', r.key) || ((user?.role === 'super_admin' || user?.role === 'admin') && isMenuAllowed(user, r.id)));
+  ].filter(r => {
+    if (r.key === 'user_activity') return isAdminRole;
+    return canView(user, 'more', 'enterprise_administration', r.key) || (isAdminRole && isMenuAllowed(user, r.id));
+  });
 
   if (!canView(user, 'more')) {
     return (

@@ -372,11 +372,52 @@ export const api = {
   getServiceWorkflow: async (serviceNameOrId: string) => {
     return request<any>(`/service-workflows/${encodeURIComponent(serviceNameOrId)}`);
   },
-  saveServiceWorkflow: async (payload: { service_id?: string; service_name: string; stages: any[] }) => {
+  saveServiceWorkflow: async (payload: {
+    id?: string;
+    service_id?: string;
+    service_name: string;
+    linked_services?: Array<{ service_id?: string; service_name: string }>;
+    service_names?: string[];
+    stages: any[];
+    user_button_permissions?: Record<string, string[]>;
+  }) => {
     return request<any>('/service-workflows', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  deleteServiceWorkflow: async (wid: string) => {
+    return request<any>(`/service-workflows/${wid}`, { method: 'DELETE' });
+  },
+  getServiceAssignmentOptions: async () => {
+    return request<{ staff: any[]; posts: any[] }>('/services/assignment-options');
+  },
+  getTaskWorkflowPermissions: async (tid: string, serviceItemIndex?: number) => {
+    const q = serviceItemIndex !== undefined ? `?service_item_index=${serviceItemIndex}` : '';
+    return request<{ task_id: string; service_name?: string; current_stage_index: number; current_stage_name?: string; allowed_buttons: string[] }>(`/tasks-workflow/${tid}/permissions${q}`);
+  },
+  getUserActivity: async (params?: { mode?: string; date?: string; from_date?: string; to_date?: string; month?: string; user_id?: string; module?: string; q?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.mode) sp.append('mode', params.mode);
+    if (params?.date) sp.append('date', params.date);
+    if (params?.from_date) sp.append('from_date', params.from_date);
+    if (params?.to_date) sp.append('to_date', params.to_date);
+    if (params?.month) sp.append('month', params.month);
+    if (params?.user_id) sp.append('user_id', params.user_id);
+    if (params?.module) sp.append('module', params.module);
+    if (params?.q) sp.append('q', params.q);
+    if (params?.limit) sp.append('limit', String(params.limit));
+    const q = sp.toString();
+    return request<{ items: any[]; total: number; users_summary: any[]; filter_range: any }>(`/user-activity${q ? `?${q}` : ''}`);
+  },
+  getUserActivityUsers: async () => {
+    return request<any[]>('/user-activity/users');
+  },
+  trackUserActivity: async (payload: { module: string; action?: string; summary?: string; record_id?: string; path?: string }) => {
+    return request<any>('/user-activity/track', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).catch(() => null);
   },
   createPunch: async (payload: { type: 'in' | 'out'; lat?: number; lng?: number; accuracy?: number; place_name?: string; selfie: { uri: string; name: string; type: string } }) => {
     const token = await tokenStore.get();

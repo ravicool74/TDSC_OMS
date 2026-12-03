@@ -30,7 +30,7 @@ from post_routes import make_post_router
 from role_routes import make_role_router, ALL_MENU_IDS, get_all_perms, build_role_menu_matrix, derive_permissions_and_menus_from_matrix
 from user_routes import make_user_router
 from service_routes import make_service_router
-from audit_routes import make_audit_router
+from audit_routes import make_audit_router, make_user_activity_router
 from notification_routes import make_notification_router
 from customer_vault_routes import make_customer_vault_router
 from accounting_extra_routes import make_accounting_extra_router
@@ -560,6 +560,11 @@ class Task(BaseModel):
     chat_participants: List[str] = Field(default_factory=list)
     service_id: Optional[str] = None
     service_name: Optional[str] = None
+    service_names: List[str] = Field(default_factory=list)
+    service_items: List[dict] = Field(default_factory=list)
+    assistant_branch_managers: List[dict] = Field(default_factory=list)
+    task_leaders: List[dict] = Field(default_factory=list)
+    assigned_user_ids: List[str] = Field(default_factory=list)
     workflow_stages: List[dict] = Field(default_factory=list)
     current_stage_index: Optional[int] = 0
     workflow_history: List[dict] = Field(default_factory=list)
@@ -1585,7 +1590,7 @@ async def signup():
 
 
 @api_router.post("/auth/login", response_model=AuthResponse)
-async def login(payload: LoginInput):
+async def login(payload: LoginInput, request: Request):
     ident = payload.email.strip()
     ident_lower = ident.lower()
     doc = await db.users.find_one({
@@ -1607,6 +1612,9 @@ async def login(payload: LoginInput):
     doc = await enrich_user_permissions(doc)
     user = User(**doc)
     token = await create_session(user.user_id)
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "")
+    ua = request.headers.get("user-agent", "")[:120]
+    await log_audit_entry(db, user, "auth", "login", user.user_id, None, {"summary": f"{user.name} logged into TDSC OMS"}, ip_address=ip, device_info=ua)
     return AuthResponse(session_token=token, user=user)
 
 
@@ -2396,17 +2404,68 @@ async def create_task(payload: TaskInput, current: User = Depends(get_current_us
             "note": "Task created",
         })
 
-    # Resolve workflow stages for service if available
+    # Resolve workflow stages and default Task Leader / ABM for service if available
+    from service_workflow_routes import find_workflow_for_service
     wf_stages = []
     svc_name = payload.service_name or (tt or {}).get("name")
-    if svc_name:
-        swf = await db.service_workflows.find_one({"service_name": svc_name}, {"_id": 0})
+    auto_tls, auto_abms, auto_uids = [], [], []
+    if svc_name or payload.service_id:
+        swf = await find_workflow_for_service(db, svc_name, payload.service_id)
         if swf and swf.get("stages"):
             wf_stages = swf["stages"]
+        svc_doc = await db.services.find_one(
+            {"$or": [
+                {"id": payload.service_id} if payload.service_id else {"_id": None},
+                {"name": {"$regex": f"^{re.escape(svc_name or '')}$", "$options": "i"}} if svc_name else {"_id": None},
+            ]},
+            {"_id": 0}
+        )
+        if svc_doc:
+            auto_tls = svc_doc.get("task_leaders") or []
+            auto_abms = svc_doc.get("assistant_branch_managers") or []
+            for x in (auto_tls + auto_abms):
+                uid = x.get("user_id") or x.get("employee_id")
+                if uid and uid not in auto_uids:
+                    auto_uids.append(uid)
 
-    participants = list(payload.chat_participants or [])
-    if payload.assignee_id and payload.assignee_id not in participants:
-        participants.append(payload.assignee_id)
+    eff_assignee_id = payload.assignee_id
+    eff_assignee_name = payload.assignee_name
+    if not eff_assignee_id and (auto_tls or auto_abms):
+        first_emp = auto_tls[0] if auto_tls else auto_abms[0]
+        eff_assignee_id = first_emp.get("user_id") or first_emp.get("employee_id")
+        eff_assignee_name = first_emp.get("name")
+        if len(auto_tls) > 1:
+            eff_assignee_name = f"{auto_tls[0].get('name')} (+{len(auto_tls)-1})"
+
+    participants = list(dict.fromkeys(
+        list(payload.chat_participants or []) +
+        ([eff_assignee_id] if eff_assignee_id else []) +
+        auto_uids
+    ))
+    assigned_user_ids = list(dict.fromkeys(([eff_assignee_id] if eff_assignee_id else []) + auto_uids))
+
+    service_items_list = []
+    if svc_name:
+        first_tl = auto_tls[0] if auto_tls else {}
+        first_abm = auto_abms[0] if auto_abms else {}
+        service_items_list.append({
+            "item_index": 0,
+            "service_id": payload.service_id,
+            "service_name": svc_name,
+            "task_leaders": auto_tls,
+            "assistant_branch_managers": auto_abms,
+            "task_leader_id": first_tl.get("user_id") or first_tl.get("employee_id"),
+            "task_leader_name": first_tl.get("name"),
+            "task_leader_post": first_tl.get("post"),
+            "abm_id": first_abm.get("user_id") or first_abm.get("employee_id"),
+            "abm_name": first_abm.get("name"),
+            "abm_post": first_abm.get("post"),
+            "workflow_stages": wf_stages or stages,
+            "current_stage_index": 0,
+            "current_stage_name": (first or {}).get("name") or (wf_stages[0]["name"] if wf_stages else None),
+            "status": "todo",
+            "workflow_history": [],
+        })
 
     t = Task(
         task_no=task_no,
@@ -2418,6 +2477,11 @@ async def create_task(payload: TaskInput, current: User = Depends(get_current_us
         chat_participants=participants,
         service_id=payload.service_id,
         service_name=svc_name,
+        service_names=[svc_name] if svc_name else [],
+        service_items=service_items_list,
+        assistant_branch_managers=auto_abms,
+        task_leaders=auto_tls,
+        assigned_user_ids=assigned_user_ids,
         workflow_stages=wf_stages or stages,
         stages=stages,
         current_stage_id=(first or {}).get("id"),
@@ -2429,7 +2493,7 @@ async def create_task(payload: TaskInput, current: User = Depends(get_current_us
         voucher_date=payload.voucher_date,
         total_amount=total, paid_amount=paid, dues_amount=dues,
         deadline=payload.deadline,
-        assignee_id=payload.assignee_id, assignee_name=payload.assignee_name,
+        assignee_id=eff_assignee_id, assignee_name=eff_assignee_name,
         customer_id=payload.customer_id, customer_code=payload.customer_code,
         customer_name=payload.customer_name, customer_mobile=payload.customer_mobile,
         customer_pan=payload.customer_pan, customer_address=payload.customer_address,
@@ -2444,7 +2508,7 @@ async def create_task(payload: TaskInput, current: User = Depends(get_current_us
 async def sync_all_voucher_tasks_endpoint(current: User = Depends(require_admin)):
     """
     Dedicated endpoint to clean up any duplicate voucher tasks and synchronize
-    all voucher tasks with the latest reconciled invoice numbers.
+    all voucher tasks with the latest reconciled invoice numbers and service assignments.
     """
     count = await _cleanup_and_sync_all_voucher_tasks()
     return {"status": "ok", "synced_vouchers": count}
@@ -2468,8 +2532,12 @@ async def list_tasks(
     if mine or (not can_view_all_tasks):
         q = {"$or": [
             {"assignee_id": current.user_id},
+            {"assigned_user": current.user_id},
+            {"assigned_user_ids": current.user_id},
             {"created_by": current.user_id},
             {"chat_participants": current.user_id},
+            {"service_items.task_leader_id": current.user_id},
+            {"service_items.abm_id": current.user_id},
         ]}
 
     docs = await db.tasks.find(q, {"_id": 0}).sort("created_at", -1).to_list(1000)
@@ -2564,8 +2632,42 @@ async def get_task(tid: str, current: User = Depends(get_current_user)):
     return Task(**d)
 
 
+async def _check_task_button_permission(task_doc: dict, current: User, button_key: str) -> bool:
+    if current.role in ("admin", "super_admin"):
+        return True
+    from service_workflow_routes import find_workflow_for_service, resolve_user_stage_buttons
+    svc_name = task_doc.get("service_name") or task_doc.get("task_type_name")
+    svc_id = task_doc.get("service_id")
+    swf = await find_workflow_for_service(db, svc_name, svc_id)
+    stages = task_doc.get("workflow_stages") or (swf.get("stages") if swf else []) or []
+    idx = int(task_doc.get("current_stage_index") or 0)
+    stg = stages[idx] if 0 <= idx < len(stages) else {}
+    # If per-user overrides exist on workflow/stage, enforce them strictly
+    if swf and (current.user_id in (swf.get("user_button_permissions") or {}) or current.user_id in (stg.get("button_permissions") or {})):
+        allowed = resolve_user_stage_buttons(current, stg, swf)
+        return button_key in allowed
+    return False
+
+
 @api_router.patch("/tasks/{tid}", response_model=Task)
-async def update_task(tid: str, payload: TaskUpdate, current: User = Depends(require_admin_or_manager)):
+async def update_task(tid: str, payload: TaskUpdate, current: User = Depends(get_current_user)):
+    cur = await db.tasks.find_one({"id": tid}, {"_id": 0})
+    if not cur:
+        raise HTTPException(status_code=404, detail="Not found")
+    is_mgr_or_adm = current.role in ("admin", "super_admin", "manager", "branch_manager")
+    has_btn = await _check_task_button_permission(cur, current, "edit")
+    if not is_mgr_or_adm and not has_btn:
+        # Also allow assignee if RBAC tasks write granted and not explicitly blocked by workflow button_permissions
+        from service_workflow_routes import find_workflow_for_service, resolve_user_stage_buttons
+        swf = await find_workflow_for_service(db, cur.get("service_name"), cur.get("service_id"))
+        stages = cur.get("workflow_stages") or (swf.get("stages") if swf else []) or []
+        idx = int(cur.get("current_stage_index") or 0)
+        stg = stages[idx] if 0 <= idx < len(stages) else {}
+        if current.user_id in ((swf or {}).get("user_button_permissions") or {}) or current.user_id in ((stg or {}).get("button_permissions") or {}):
+            raise HTTPException(status_code=403, detail="Admin has restricted 'Edit' button control for your account.")
+        if cur.get("created_by") != current.user_id and cur.get("assignee_id") != current.user_id and current.user_id not in (cur.get("assigned_user_ids") or []):
+            raise HTTPException(status_code=403, detail="Manager, Admin, or assigned Edit permission required")
+
     updates = {k: v for k, v in payload.dict().items() if v is not None}
     if "sub_tasks" in updates:
         updates["sub_tasks"] = _sub_tasks_with_ids(updates["sub_tasks"])
@@ -2755,8 +2857,15 @@ async def bulk_task_action(payload: BulkTaskActionInput, current: User = Depends
 
 
 @api_router.delete("/tasks/{tid}")
-async def delete_task(tid: str, current: User = Depends(require_admin)):
+async def delete_task(tid: str, current: User = Depends(get_current_user)):
+    cur = await db.tasks.find_one({"id": tid}, {"_id": 0})
+    if not cur:
+        return {"deleted": 0}
+    has_btn = await _check_task_button_permission(cur, current, "delete")
+    if current.role not in ("admin", "super_admin") and not has_btn:
+        raise HTTPException(status_code=403, detail="Admin or workflow Delete permission required")
     res = await db.tasks.delete_one({"id": tid})
+    await log_audit_entry(db, current, "tasks", "delete", cur.get("task_no") or tid, cur, None)
     return {"deleted": res.deleted_count}
 
 
@@ -5367,6 +5476,191 @@ async def _get_global_auto_toggle() -> bool:
     return True if val is None else bool(val)
 
 
+def _match_service_doc(item_name: str, services_docs: List[dict]) -> Optional[dict]:
+    if not item_name or not services_docs:
+        return None
+    nm = item_name.strip().lower()
+    slug = _slug(item_name)
+    # 1. Exact name match
+    for s in services_docs:
+        if (s.get("name") or "").strip().lower() == nm:
+            return s
+    # 2. Substring match
+    for s in services_docs:
+        snm = (s.get("name") or "").strip().lower()
+        if snm and (snm in nm or nm in snm):
+            return s
+    # 3. Keyword / token match
+    keyword_aliases = {
+        "dsc": ["digital signature", "dsc"],
+        "gst": ["gst"],
+        "tender": ["e-tender", "tender", "ireps"],
+        "eproc": ["eproc", "eproc2"],
+        "gem": ["gem"],
+        "epfo": ["epfo", "esic"],
+        "fssai": ["fssai"],
+        "contractor": ["contractor"],
+        "registration": ["registration"],
+        "income": ["income tax", "itr"],
+        "company": ["company", "pvt ltd", "llp"],
+        "msme": ["msme", "udyam"],
+        "trade": ["trade license"],
+        "factory": ["factory license"],
+    }
+    for key, kws in keyword_aliases.items():
+        if key in nm or key in slug:
+            for s in services_docs:
+                snm = (s.get("name") or "").lower()
+                if any(kw in snm for kw in kws):
+                    return s
+    return None
+
+
+def _match_workflow_doc(svc_name: str, svc_id: Optional[str], item_name: str, wf_docs: List[dict]) -> Optional[dict]:
+    if not wf_docs:
+        return None
+    targets = [x.strip().lower() for x in (svc_name, item_name) if x and x.strip()]
+    for w in wf_docs:
+        if svc_id and (w.get("service_id") == svc_id or any(ls.get("service_id") == svc_id for ls in (w.get("linked_services") or []) if isinstance(ls, dict))):
+            return w
+        candidates = [(w.get("service_name") or "").strip().lower()]
+        candidates.extend([str(x).strip().lower() for x in (w.get("service_names") or []) if x])
+        candidates.extend([str(ls.get("service_name") or "").strip().lower() for ls in (w.get("linked_services") or []) if isinstance(ls, dict)])
+        for t in targets:
+            if t in candidates:
+                return w
+    # Fallback substring match
+    for w in wf_docs:
+        wnm = (w.get("service_name") or "").strip().lower()
+        for t in targets:
+            if wnm and (wnm in t or t in wnm):
+                return w
+    return None
+
+
+async def _resolve_voucher_services_and_assignments(items_list: List[Any], fallback_setting: Optional[dict] = None) -> dict:
+    """
+    Resolve all services listed on a voucher along with their fixed workflows,
+    Task Leaders, and Assistant Branch Managers.
+    Strictly supports Multi-Service Single Voucher Task assignment.
+    """
+    services_docs = await db.services.find({}, {"_id": 0}).to_list(500)
+    wf_docs = await db.service_workflows.find({}, {"_id": 0}).to_list(300)
+
+    seen_svc_keys = set()
+    service_items = []
+    all_tls = []
+    all_abms = []
+    all_assigned_uids = []
+    leader_display_names = []
+
+    raw_items = items_list or []
+    idx = 0
+    for it in raw_items:
+        it_name = (it.get("name") if isinstance(it, dict) else getattr(it, "name", None)) or ""
+        it_name = it_name.strip()
+        if not it_name:
+            continue
+        svc = _match_service_doc(it_name, services_docs)
+        svc_name = (svc.get("name") if svc else None) or it_name
+        svc_id = svc.get("id") if svc else None
+        key = (svc_id or svc_name).lower()
+        if key in seen_svc_keys:
+            continue
+        seen_svc_keys.add(key)
+
+        swf = _match_workflow_doc(svc_name, svc_id, it_name, wf_docs)
+        wf_stages = list((swf.get("stages") if swf else None) or [])
+
+        tls = list((svc.get("task_leaders") if svc else None) or [])
+        abms = list((svc.get("assistant_branch_managers") if svc else None) or [])
+
+        for tl in tls:
+            uid = tl.get("user_id") or tl.get("employee_id")
+            if uid and uid not in all_assigned_uids:
+                all_assigned_uids.append(uid)
+            if tl.get("name") and tl["name"] not in leader_display_names:
+                leader_display_names.append(tl["name"])
+            all_tls.append(tl)
+
+        for abm in abms:
+            uid = abm.get("user_id") or abm.get("employee_id")
+            if uid and uid not in all_assigned_uids:
+                all_assigned_uids.append(uid)
+            all_abms.append(abm)
+
+        # Also collect stage employees if assigned in workflow
+        for stg in wf_stages:
+            e_uid = stg.get("employee_id")
+            if e_uid and e_uid not in all_assigned_uids:
+                all_assigned_uids.append(e_uid)
+
+        first_tl = tls[0] if tls else (abms[0] if abms else {})
+        first_abm = abms[0] if abms else {}
+
+        service_items.append({
+            "item_index": idx,
+            "service_id": svc_id,
+            "service_name": svc_name,
+            "task_leaders": tls,
+            "assistant_branch_managers": abms,
+            "task_leader_id": first_tl.get("user_id") or first_tl.get("employee_id"),
+            "task_leader_name": first_tl.get("name"),
+            "task_leader_post": first_tl.get("post"),
+            "abm_id": first_abm.get("user_id") or first_abm.get("employee_id"),
+            "abm_name": first_abm.get("name"),
+            "abm_post": first_abm.get("post"),
+            "workflow_stages": wf_stages,
+            "current_stage_index": 0,
+            "current_stage_name": wf_stages[0]["name"] if wf_stages else "Data Entry Operator",
+            "status": "todo",
+            "workflow_history": [],
+        })
+        idx += 1
+
+    # Fallback if voucher had no items or no Task Leaders on services
+    fallback_uid = (fallback_setting or {}).get("default_assignee_id")
+    fallback_name = (fallback_setting or {}).get("default_assignee_name")
+    if fallback_uid and fallback_uid not in all_assigned_uids:
+        all_assigned_uids.append(fallback_uid)
+
+    if leader_display_names:
+        primary_uid = all_assigned_uids[0] if all_assigned_uids else None
+        primary_name = leader_display_names[0] if len(leader_display_names) == 1 else f"{leader_display_names[0]} (+{len(leader_display_names)-1})"
+    elif all_abms:
+        primary_uid = all_abms[0].get("user_id") or all_abms[0].get("employee_id")
+        primary_name = all_abms[0].get("name")
+    elif fallback_uid:
+        primary_uid = fallback_uid
+        primary_name = fallback_name
+    else:
+        primary_uid = None
+        primary_name = None
+
+    service_names = [si["service_name"] for si in service_items]
+    if len(service_names) == 1:
+        display_service_name = service_names[0]
+    elif len(service_names) > 1:
+        display_service_name = f"{service_names[0]} (+{len(service_names)-1} more)"
+    else:
+        display_service_name = (fallback_setting or {}).get("service_label") or "Service Task"
+
+    primary_wf_stages = service_items[0]["workflow_stages"] if service_items else []
+
+    return {
+        "service_items": service_items,
+        "service_names": service_names,
+        "display_service_name": display_service_name,
+        "primary_service_id": service_items[0]["service_id"] if service_items else None,
+        "primary_wf_stages": primary_wf_stages,
+        "all_tls": all_tls,
+        "all_abms": all_abms,
+        "assigned_user_ids": all_assigned_uids,
+        "primary_assignee_id": primary_uid,
+        "primary_assignee_name": primary_name,
+    }
+
+
 async def _sync_tasks_for_invoice(inv_or_id, skip_reconcile: bool = False):
     """
     Synchronizes tasks linked to a voucher (sale invoice):
@@ -5374,7 +5668,8 @@ async def _sync_tasks_for_invoice(inv_or_id, skip_reconcile: bool = False):
     - Verifies how much payment was due, how much is paid now, and remaining dues.
     - Strictly deduplicates tasks: ensures at most 1 'task_followup' and 1 'payment_followup' per voucher.
       Surplus duplicate tasks are purged from db.tasks.
-    - Updates remaining tasks with live total_amount, paid_amount, dues_amount, and customer details.
+    - Updates remaining tasks with live total_amount, paid_amount, dues_amount, customer details,
+      and auto-assigned Task Leaders / Assistant Branch Managers / Multi-Service breakdown.
     - For payment_followup: updates live description with balance and marks priority (low if dues <= 0, else high).
     """
     try:
@@ -5501,14 +5796,62 @@ async def _sync_tasks_for_invoice(inv_or_id, skip_reconcile: bool = False):
             "customer_address": party_address,
         }
 
+        resolved = await _resolve_voucher_services_and_assignments(inv_doc.get("items") or [], None)
+
         if best_tf:
-            await db.tasks.update_one({"id": best_tf["id"]}, {"$set": common_updates})
+            tf_updates = dict(common_updates)
+            existing_items = best_tf.get("service_items") or []
+            # Merge service_items preserving existing workflow progress by service_name
+            existing_by_name = {(it.get("service_name") or "").lower(): it for it in existing_items}
+            merged_items = []
+            for s_item in resolved["service_items"]:
+                prev = existing_by_name.get((s_item.get("service_name") or "").lower())
+                if prev:
+                    kept = dict(prev)
+                    kept["item_index"] = s_item["item_index"]
+                    kept["service_id"] = s_item["service_id"] or prev.get("service_id")
+                    kept["task_leaders"] = s_item["task_leaders"] or prev.get("task_leaders", [])
+                    kept["assistant_branch_managers"] = s_item["assistant_branch_managers"] or prev.get("assistant_branch_managers", [])
+                    kept["task_leader_id"] = s_item["task_leader_id"] or prev.get("task_leader_id")
+                    kept["task_leader_name"] = s_item["task_leader_name"] or prev.get("task_leader_name")
+                    kept["task_leader_post"] = s_item["task_leader_post"] or prev.get("task_leader_post")
+                    kept["abm_id"] = s_item["abm_id"] or prev.get("abm_id")
+                    kept["abm_name"] = s_item["abm_name"] or prev.get("abm_name")
+                    kept["abm_post"] = s_item["abm_post"] or prev.get("abm_post")
+                    if not prev.get("workflow_stages") and s_item["workflow_stages"]:
+                        kept["workflow_stages"] = s_item["workflow_stages"]
+                    merged_items.append(kept)
+                else:
+                    merged_items.append(s_item)
+
+            if merged_items:
+                tf_updates["service_items"] = merged_items
+                tf_updates["service_names"] = resolved["service_names"]
+                tf_updates["service_name"] = resolved["display_service_name"]
+                tf_updates["task_leaders"] = resolved["all_tls"]
+                tf_updates["assistant_branch_managers"] = resolved["all_abms"]
+
+            if not best_tf.get("assignee_id") and resolved["primary_assignee_id"]:
+                tf_updates["assignee_id"] = resolved["primary_assignee_id"]
+                tf_updates["assignee_name"] = resolved["primary_assignee_name"]
+            if resolved["assigned_user_ids"]:
+                merged_uids = list(dict.fromkeys(list(best_tf.get("assigned_user_ids") or []) + resolved["assigned_user_ids"]))
+                merged_chat = list(dict.fromkeys(list(best_tf.get("chat_participants") or []) + resolved["assigned_user_ids"]))
+                tf_updates["assigned_user_ids"] = merged_uids
+                tf_updates["chat_participants"] = merged_chat
+
+            await db.tasks.update_one({"id": best_tf["id"]}, {"$set": tf_updates})
 
         if best_pf:
             pf_updates = dict(common_updates)
             pf_updates["title"] = f"Payment Follow-up — {party_name}"
             pf_updates["description"] = f"Follow-up on {inv_no}. Balance: ₹{dues_amt:,.2f} (Total: ₹{total_amt:,.2f}, Paid: ₹{paid_amt:,.2f})"
             pf_updates["priority"] = "low" if dues_amt <= 0 else "high"
+            if not best_pf.get("assignee_id") and resolved["primary_assignee_id"]:
+                pf_updates["assignee_id"] = resolved["primary_assignee_id"]
+                pf_updates["assignee_name"] = resolved["primary_assignee_name"]
+            if resolved["assigned_user_ids"]:
+                pf_updates["assigned_user_ids"] = list(dict.fromkeys(list(best_pf.get("assigned_user_ids") or []) + resolved["assigned_user_ids"]))
             await db.tasks.update_one({"id": best_pf["id"]}, {"$set": pf_updates})
 
         return {"synced": True, "voucher_no": inv_no, "total": total_amt, "paid": paid_amt, "dues": dues_amt}
@@ -5521,7 +5864,8 @@ async def _cleanup_and_sync_all_voucher_tasks():
     """
     Backfill and cleanup:
     1. Iterates over all sale invoices and calls _sync_tasks_for_invoice.
-    2. Ensures exactly 1 Work Followup and 1 Payment Followup task per voucher.
+    2. Ensures exactly 1 Work Followup and 1 Payment Followup task per voucher,
+       with Service Task Leaders / ABMs auto-assigned cleanly.
     """
     try:
         logger.info("Starting _cleanup_and_sync_all_voucher_tasks...")
@@ -5562,12 +5906,11 @@ async def _auto_create_tasks_for_invoice(inv, current: User):
 
     existing = await db.tasks.find({"$or": or_conds}, {"_id": 0}).to_list(10) if or_conds else []
     if existing:
-        # Already exists! Deduplicate and sync to latest numbers, never create duplicates
         await _sync_tasks_for_invoice(inv)
         return existing
 
     setting = await _match_service_setting(inv)
-    if not setting or not setting.get("auto_task_enabled", True):
+    if setting and not setting.get("auto_task_enabled", True):
         return []
 
     cust = await db.customers.find_one({"id": inv.party_id}, {"_id": 0}) if inv.party_id else None
@@ -5575,11 +5918,15 @@ async def _auto_create_tasks_for_invoice(inv, current: User):
     cust_addr = (cust or {}).get("address")
     cust_code = (cust or {}).get("customer_code")
 
-    service_label = setting["service_label"]
-    deadline_days = int(setting.get("default_deadline_days") or 7)
-    followup_days = int(setting.get("default_followup_days") or 3)
-    assignee_id = setting.get("default_assignee_id")
-    assignee_name = setting.get("default_assignee_name")
+    deadline_days = int((setting or {}).get("default_deadline_days") or 7)
+    followup_days = int((setting or {}).get("default_followup_days") or 3)
+
+    resolved = await _resolve_voucher_services_and_assignments(inv.items or [], setting)
+    service_label = resolved["display_service_name"]
+    assignee_id = resolved["primary_assignee_id"]
+    assignee_name = resolved["primary_assignee_name"]
+    assigned_uids = resolved["assigned_user_ids"]
+    wf_stages = resolved["primary_wf_stages"]
 
     def _add_days(d: str, days: int) -> str:
         try:
@@ -5605,21 +5952,24 @@ async def _auto_create_tasks_for_invoice(inv, current: User):
 
     tasks_created = []
 
-    # Look up service workflow stages
-    swf = await db.service_workflows.find_one({"service_name": service_label}, {"_id": 0})
-    wf_stages = (swf.get("stages") if swf else []) or []
-
+    svc_summary_desc = ", ".join(resolved["service_names"]) if resolved["service_names"] else service_label
     service_task = Task(
         task_no=await _next_no("task_no", "TSK"),
         title=f"{service_label} — {inv.party_name}",
-        description=f"Auto-generated on {inv.invoice_no}. Complete {service_label}.",
+        description=f"Auto-generated on {inv.invoice_no}. Services: {svc_summary_desc}.",
         task_category="task_followup",
+        service_id=resolved["primary_service_id"],
         service_name=service_label,
+        service_names=resolved["service_names"],
+        service_items=resolved["service_items"],
+        assistant_branch_managers=resolved["all_abms"],
+        task_leaders=resolved["all_tls"],
+        assigned_user_ids=assigned_uids,
         workflow_stages=wf_stages,
         current_stage_name=wf_stages[0]["name"] if wf_stages else "Data Entry Operator",
         deadline=_add_days(inv.date, deadline_days),
         assignee_id=assignee_id, assignee_name=assignee_name,
-        chat_participants=[assignee_id] if assignee_id else [],
+        chat_participants=assigned_uids,
         priority="high", status="todo",
         created_by=current.user_id, created_by_name=current.name,
         **common_customer, **common_voucher,
@@ -5631,6 +5981,11 @@ async def _auto_create_tasks_for_invoice(inv, current: User):
     swf_pay = await db.service_workflows.find_one({"service_name": "Payment Follow-up"}, {"_id": 0})
     pay_stages = (swf_pay.get("stages") if swf_pay else []) or []
 
+    # Assign payment follow-up to first ABM if available, else Task Leader
+    pay_assignee_id = (resolved["all_abms"][0].get("user_id") or resolved["all_abms"][0].get("employee_id")) if resolved["all_abms"] else assignee_id
+    pay_assignee_name = resolved["all_abms"][0].get("name") if resolved["all_abms"] else assignee_name
+    pay_uids = list(dict.fromkeys(([pay_assignee_id] if pay_assignee_id else []) + assigned_uids))
+
     followup_task = Task(
         task_no=await _next_no("task_no", "TSK"),
         title=f"Payment Follow-up — {inv.party_name}",
@@ -5640,8 +5995,9 @@ async def _auto_create_tasks_for_invoice(inv, current: User):
         workflow_stages=pay_stages,
         current_stage_name=pay_stages[0]["name"] if pay_stages else "Invoice Notice Sent",
         deadline=_add_days(inv.date, followup_days),
-        assignee_id=assignee_id, assignee_name=assignee_name,
-        chat_participants=[assignee_id] if assignee_id else [],
+        assignee_id=pay_assignee_id, assignee_name=pay_assignee_name,
+        assigned_user_ids=pay_uids,
+        chat_participants=pay_uids,
         priority="low" if bal_val <= 0 else "high", status="todo",
         created_by=current.user_id, created_by_name=current.name,
         **common_customer, **common_voucher,
@@ -7448,6 +7804,9 @@ async def startup():
             await db.services.create_index("id", unique=True)
             await db.services.create_index("service_id", unique=True)
             await db.audit_logs.create_index("id", unique=True)
+            await db.audit_logs.create_index("created_at")
+            await db.user_activity_logs.create_index("created_at")
+            await db.user_activity_logs.create_index("user_id")
             await db.notifications.create_index("id", unique=True)
             await db.gps_tracking.create_index("id", unique=True)
             await db.estimates.create_index("id", unique=True)
@@ -7478,6 +7837,7 @@ api_router.include_router(make_role_router(db, get_current_user, require_admin, 
 api_router.include_router(make_user_router(db, get_current_user, require_admin, hash_password, put_object, get_object, log_audit_entry))
 api_router.include_router(make_service_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_audit_router(db, get_current_user, require_admin))
+api_router.include_router(make_user_activity_router(db, get_current_user))
 api_router.include_router(make_notification_router(db, get_current_user))
 api_router.include_router(make_customer_vault_router(db, get_current_user, require_admin_or_manager))
 api_router.include_router(make_accounting_extra_router(db, get_current_user, require_admin, require_admin_or_manager))
@@ -7505,6 +7865,125 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_ACTIVITY_GET_CACHE: dict = {}
+
+
+def _infer_activity_meta(method: str, path: str):
+    clean = path.replace("/api/", "/").strip("/")
+    parts = [p for p in clean.split("/") if p]
+    module = parts[0] if parts else "system"
+    if module == "accounting" and len(parts) > 1:
+        module = f"accounting_{parts[1]}"
+    verb = {
+        "POST": "create" if not parts[-1:] or parts[-1] not in ("action", "bulk-action", "login", "sync-vouchers") else parts[-1],
+        "PUT": "update",
+        "PATCH": "update",
+        "DELETE": "delete",
+        "GET": "view",
+    }.get(method, method.lower())
+    record_id = parts[-1] if len(parts) >= 2 and method != "GET" else ""
+    if record_id in ("action", "bulk-action", "upload", "batch-upload", "move-files", "permissions") and len(parts) >= 3:
+        record_id = parts[-2]
+    summary = f"{verb.replace('_', ' ').title()} • /{clean}"
+    return module, verb, record_id, summary
+
+
+@app.middleware("http")
+async def activity_tracking_middleware(request: Request, call_next):
+    response = await call_next(request)
+    try:
+        method = request.method.upper()
+        path = request.url.path or ""
+        if not path.startswith("/api/") or method in ("OPTIONS", "HEAD"):
+            return response
+        if response.status_code >= 500:
+            return response
+
+        skip_prefixes = (
+            "/api/health",
+            "/api/auth/",
+            "/api/notifications",
+            "/api/user-activity",
+            "/api/audit-logs",
+        )
+        if any(path.startswith(sp) for sp in skip_prefixes) or path.endswith("/chat"):
+            return response
+
+        # Capture all mutations + key module GET screen opens (throttled 60s per user+path)
+        key_get_paths = (
+            "/api/invoices", "/api/customers", "/api/tasks", "/api/services",
+            "/api/tenders", "/api/document-library", "/api/accounting",
+            "/api/payroll", "/api/employees", "/api/manage-users",
+        )
+        if method == "GET" and not any(path.startswith(kp) for kp in key_get_paths):
+            return response
+
+        auth_hdr = request.headers.get("authorization") or ""
+        token = None
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        elif request.cookies.get("session_token"):
+            token = request.cookies.get("session_token")
+        if not token:
+            return response
+
+        async def _log_bg():
+            try:
+                sess = await db.user_sessions.find_one({"session_token": token}, {"_id": 0, "user_id": 1})
+                if not sess:
+                    return
+                uid = sess.get("user_id")
+                if not uid:
+                    return
+                if method == "GET":
+                    import time as _t
+                    now_ts = _t.time()
+                    ckey = f"{uid}:{path}"
+                    if now_ts - _ACTIVITY_GET_CACHE.get(ckey, 0) < 60:
+                        return
+                    _ACTIVITY_GET_CACHE[ckey] = now_ts
+                    if len(_ACTIVITY_GET_CACHE) > 2000:
+                        _ACTIVITY_GET_CACHE.clear()
+
+                u = await db.users.find_one({"user_id": uid}, {"_id": 0, "user_id": 1, "name": 1, "email": 1, "role": 1})
+                if not u:
+                    return
+                if u.get("role") in ("customer", "contractor"):
+                    return
+                mod, verb, rec_id, summary = _infer_activity_meta(method, path)
+                ist_tz = timezone(timedelta(hours=5, minutes=30))
+                now_dt = now_utc()
+                ist_dt = now_dt.astimezone(ist_tz)
+                ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "")
+                ua = request.headers.get("user-agent", "")[:120]
+                await db.user_activity_logs.insert_one({
+                    "id": f"uact_{now_dt.strftime('%Y%m%d%H%M%S')}_{os.urandom(4).hex()}",
+                    "user_id": u.get("user_id"),
+                    "user_name": u.get("name"),
+                    "user_email": u.get("email", ""),
+                    "user_role": u.get("role", "employee"),
+                    "module": mod,
+                    "action": verb,
+                    "summary": summary,
+                    "record_id": rec_id,
+                    "method": method,
+                    "path": path,
+                    "status_code": response.status_code,
+                    "ip_address": ip,
+                    "device_info": ua,
+                    "date_ist": ist_dt.strftime("%Y-%m-%d"),
+                    "time_ist": ist_dt.strftime("%I:%M:%S %p"),
+                    "created_at": now_dt,
+                })
+            except Exception:
+                pass
+
+        asyncio.create_task(_log_bg())
+    except Exception:
+        pass
+    return response
 
 
 @app.exception_handler(Exception)

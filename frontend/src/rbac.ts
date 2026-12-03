@@ -115,6 +115,7 @@ export const FOUR_MENU_STRUCTURE = {
           { key: 'users', title: 'System User Directory', icon: 'person-add', route: '/admin/users', description: 'Credentials and accounts' },
           { key: 'roles', title: 'Roles & RBAC Matrix', icon: 'shield-checkmark', route: '/admin/roles', description: 'Access control rights' },
           { key: 'audit_logs', title: 'Security Audit Trail', icon: 'finger-print', route: '/admin/audit-logs', description: 'Security event logs' },
+          { key: 'user_activity', title: 'User Activity', icon: 'pulse', route: '/admin/user-activity', description: 'Daily user activity audit logs (Admin only)' },
           { key: 'settings', title: 'System Settings & Backup', icon: 'settings', route: '/admin/settings', description: 'System setup and DB' },
         ],
       },
@@ -155,6 +156,7 @@ export const SYSTEM_MENUS: SystemMenuItem[] = [
   { id: 'user_management', title: 'User Directory & Access', category: 'Administration', route: '/admin/users', icon: 'person-add', description: 'System user accounts, credentials, status' },
   { id: 'roles_permissions', title: 'Roles & RBAC Matrix', category: 'Administration', route: '/admin/roles', icon: 'shield-checkmark', description: 'Access control matrix and menu permissions' },
   { id: 'audit_logs', title: 'Security Audit Trail', category: 'Administration', route: '/admin/audit-logs', icon: 'finger-print', description: 'Immutable security and audit event logs' },
+  { id: 'user_activity', title: 'User Activity', category: 'Administration', route: '/admin/user-activity', icon: 'pulse', description: 'Admin-only daily/weekly/monthly user activity logs' },
   { id: 'settings', title: 'System Settings & Backup', category: 'Administration', route: '/admin/settings', icon: 'settings', description: 'System config, company profile, database backup' },
 ];
 

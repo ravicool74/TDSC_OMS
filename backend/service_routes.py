@@ -1,3 +1,5 @@
+import re
+import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -5,6 +7,14 @@ from pydantic import BaseModel, Field
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+class ServiceStaffEntry(BaseModel):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex[:8])
+    user_id: Optional[str] = None
+    employee_id: Optional[str] = None
+    name: str
+    post: Optional[str] = ""
+    post_id: Optional[str] = None
 
 class Service(BaseModel):
     id: str
@@ -15,6 +25,8 @@ class Service(BaseModel):
     gst_percent: float = 18.0
     sac_hsn: Optional[str] = "998313"
     status: str = "active"  # active, inactive
+    assistant_branch_managers: List[ServiceStaffEntry] = Field(default_factory=list)
+    task_leaders: List[ServiceStaffEntry] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=now_utc)
     updated_at: datetime = Field(default_factory=now_utc)
 
@@ -25,6 +37,8 @@ class ServiceInput(BaseModel):
     gst_percent: float = 18.0
     sac_hsn: Optional[str] = "998313"
     status: str = "active"
+    assistant_branch_managers: Optional[List[ServiceStaffEntry]] = Field(default_factory=list)
+    task_leaders: Optional[List[ServiceStaffEntry]] = Field(default_factory=list)
 
 class ServiceUpdate(BaseModel):
     name: Optional[str] = None
@@ -33,6 +47,8 @@ class ServiceUpdate(BaseModel):
     gst_percent: Optional[float] = None
     sac_hsn: Optional[str] = None
     status: Optional[str] = None
+    assistant_branch_managers: Optional[List[ServiceStaffEntry]] = None
+    task_leaders: Optional[List[ServiceStaffEntry]] = None
 
 DEFAULT_SERVICES = [
     {"name": "Digital Signature (DSC Class 3)", "rate": 2000.0, "gst_percent": 18.0, "sac_hsn": "998313", "description": "Class 3 DSC Signing & Encryption Combo with 2 Years validity"},
@@ -130,6 +146,65 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
         items = await cursor.to_list(100)
         return items
 
+    @router.get("/assignment-options")
+    async def get_assignment_options(current: any = Depends(get_current_user)):
+        """Return active staff users (merged with employees) and active posts for dropdowns."""
+        posts = await db.posts.find({"status": {"$ne": "inactive"}}, {"_id": 0}).sort("title", 1).to_list(200)
+        post_map = {}
+        for p in posts:
+            if p.get("id"): post_map[p["id"]] = p.get("title")
+            if p.get("post_id"): post_map[p["post_id"]] = p.get("title")
+
+        users = await db.users.find(
+            {"status": {"$ne": "inactive"}, "role": {"$nin": ["customer", "contractor"]}},
+            {"_id": 0, "user_id": 1, "id": 1, "name": 1, "email": 1, "role": 1, "post_id": 1, "post_title": 1, "employee_id": 1, "branch_name": 1}
+        ).sort("name", 1).to_list(500)
+
+        emps = await db.employees.find({}, {"_id": 0, "id": 1, "name": 1, "designation": 1, "email": 1, "employee_code": 1}).sort("name", 1).to_list(500)
+        emp_by_id = {e.get("id"): e for e in emps if e.get("id")}
+        emp_by_email = {(e.get("email") or "").lower(): e for e in emps if e.get("email")}
+
+        staff = []
+        seen_uids = set()
+        seen_eids = set()
+        for u in users:
+            uid = u.get("user_id") or u.get("id")
+            if not uid or uid in seen_uids:
+                continue
+            seen_uids.add(uid)
+            eid = u.get("employee_id")
+            emp = emp_by_id.get(eid) or emp_by_email.get((u.get("email") or "").lower())
+            if emp and emp.get("id"):
+                seen_eids.add(emp["id"])
+            post_title = u.get("post_title") or post_map.get(u.get("post_id") or "") or (emp.get("designation") if emp else "") or (u.get("role") or "").replace("_", " ").title()
+            staff.append({
+                "user_id": uid,
+                "employee_id": eid or (emp.get("id") if emp else None),
+                "name": u.get("name") or (emp.get("name") if emp else "User"),
+                "email": u.get("email") or "",
+                "role": u.get("role") or "employee",
+                "post": post_title,
+                "post_id": u.get("post_id"),
+                "branch_name": u.get("branch_name") or "",
+            })
+
+        for e in emps:
+            eid = e.get("id")
+            if eid in seen_eids:
+                continue
+            staff.append({
+                "user_id": None,
+                "employee_id": eid,
+                "name": e.get("name") or "Employee",
+                "email": e.get("email") or "",
+                "role": "employee",
+                "post": e.get("designation") or "Staff",
+                "post_id": None,
+                "branch_name": "",
+            })
+
+        return {"staff": staff, "posts": posts}
+
     @router.get("/{sid}", response_model=Service)
     async def get_service(sid: str, current: any = Depends(get_current_user)):
         d = await db.services.find_one({"$or": [{"id": sid}, {"service_id": sid}]}, {"_id": 0})
@@ -162,7 +237,7 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
             "hsn_code": doc.get("sac_hsn"),
             "created_at": now,
         }
-        await db.items.update_one({"name": {"$regex": f"^{doc['name']}$", "$options": "i"}}, {"$set": item_doc}, upsert=True)
+        await db.items.update_one({"name": {"$regex": f"^{re.escape(doc['name'])}$", "$options": "i"}}, {"$set": item_doc}, upsert=True)
 
         await log_audit(db, current, "services", "create", sid, None, doc)
         return Service(**doc)
@@ -189,6 +264,44 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
             await db.items.update_one({"id": existing["id"]}, {"$set": item_updates})
 
         updated = await db.services.find_one({"id": existing["id"]}, {"_id": 0})
+
+        # Auto-assign currently unassigned tasks matching this service name when Task Leaders / ABMs are configured
+        tls = updated.get("task_leaders") or []
+        abms = updated.get("assistant_branch_managers") or []
+        if tls or abms:
+            primary = (tls[0] if tls else abms[0])
+            primary_uid = primary.get("user_id") or primary.get("employee_id")
+            primary_name = primary.get("name")
+            if len(tls) > 1:
+                primary_name = f"{tls[0].get('name')} (+{len(tls)-1})"
+            all_uids = list({
+                x.get("user_id") or x.get("employee_id")
+                for x in (tls + abms)
+                if (x.get("user_id") or x.get("employee_id"))
+            })
+            svc_name_rx = {"$regex": f"^{re.escape(updated.get('name', ''))}$", "$options": "i"}
+            if primary_uid:
+                await db.tasks.update_many(
+                    {
+                        "$and": [
+                            {"$or": [{"service_id": existing["id"]}, {"service_name": svc_name_rx}]},
+                            {"$or": [{"assignee_id": None}, {"assignee_id": ""}, {"assignee_id": {"$exists": False}}]},
+                        ]
+                    },
+                    {
+                        "$set": {
+                            "assignee_id": primary_uid,
+                            "assignee_name": primary_name,
+                            "task_leaders": tls,
+                            "assistant_branch_managers": abms,
+                        },
+                        "$addToSet": {
+                            "assigned_user_ids": {"$each": all_uids},
+                            "chat_participants": {"$each": all_uids},
+                        },
+                    }
+                )
+
         await log_audit(db, current, "services", "update", existing.get("service_id"), existing, updated)
         return Service(**updated)
 

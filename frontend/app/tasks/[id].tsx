@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, Text, StyleSheet, ScrollView, Pressable, Modal, TextInput, KeyboardAvoidingView, Platform, Alert, ActivityIndicator, FlatList } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, Pressable, Modal, TextInput, Alert, ActivityIndicator, Platform } from 'react-native';
 import { useLocalSearchParams, useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
@@ -15,11 +15,13 @@ const MAX = 10 * 1024 * 1024;
 const humanSize = (b: number) => b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(2)} MB`;
 
 const DEFAULT_STAGES = [
-  { index: 0, order: 0, name: 'Data Entry Operator', short: 'DEO', role: 'DEO' },
-  { index: 1, order: 1, name: 'Accountant', short: 'Accountant', role: 'Accountant' },
-  { index: 2, order: 2, name: 'Manager', short: 'Manager', role: 'Manager' },
-  { index: 3, order: 3, name: 'Admin', short: 'Admin', role: 'Admin' },
+  { index: 0, order: 0, name: 'Data Entry Operator', short: 'DEO', role: 'DEO', post: 'Data Entry Operator' },
+  { index: 1, order: 1, name: 'Accountant', short: 'Accountant', role: 'Accountant', post: 'Accountant' },
+  { index: 2, order: 2, name: 'Manager', short: 'Manager', role: 'Manager', post: 'Branch Manager' },
+  { index: 3, order: 3, name: 'Admin', short: 'Admin', role: 'Admin', post: 'Admin' },
 ];
+
+const ALL_BUTTON_KEYS = ['send_next_level', 'back_previous_level', 'finish', 'reopen', 'edit', 'delete', 'update'];
 
 const fmtCurr = (v: number | string | null | undefined) => {
   const n = Number(v || 0);
@@ -37,8 +39,13 @@ export default function TaskDetail() {
   const [uploading, setUploading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  // Selected Service Item index for Multi-Service Single Voucher Tasks
+  const [selectedSvcIdx, setSelectedSvcIdx] = useState<number>(0);
+  const [didAutoPickSvc, setDidAutoPickSvc] = useState(false);
+  const [allowedButtons, setAllowedButtons] = useState<string[]>(ALL_BUTTON_KEYS);
+
   // Workflow Action State
-  const [actionModal, setActionModal] = useState<string | null>(null); // 'approve' | 'forward' | 'return' | 'reject'
+  const [actionModal, setActionModal] = useState<string | null>(null); // 'send_next_level' | 'back_previous_level' | 'finish' | 'reopen' | 'update' | 'reject'
   const [actionRemarks, setActionRemarks] = useState('');
   const [actionTargetStage, setActionTargetStage] = useState<number | null>(null);
   const [actionTargetAssignee, setActionTargetAssignee] = useState<string | null>(null);
@@ -48,7 +55,6 @@ export default function TaskDetail() {
   const [chatMessages, setChatMessages] = useState<any[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatSending, setChatSending] = useState(false);
-  const [chatLoading, setChatLoading] = useState(false);
 
   // Admin Manage Chat Participants State
   const [participantsModal, setParticipantsModal] = useState(false);
@@ -67,17 +73,46 @@ export default function TaskDetail() {
       setT(task);
       setEmployees(emps);
       setChatParticipants(task.chat_participants || []);
+
+      const svcs: any[] = task.service_items || [];
+      if (svcs.length > 0 && !didAutoPickSvc && user?.user_id) {
+        const myIdx = svcs.findIndex(
+          s => s.task_leader_id === user.user_id || s.abm_id === user.user_id ||
+            (s.task_leaders || []).some((x: any) => x.user_id === user.user_id)
+        );
+        if (myIdx >= 0) {
+          setSelectedSvcIdx(myIdx);
+        }
+        setDidAutoPickSvc(true);
+      }
     } catch {}
-  }, [id]);
+  }, [id, didAutoPickSvc, user?.user_id]);
+
+  const loadButtonPermissions = useCallback(async () => {
+    if (!id || !t) return;
+    if (isAdmin) {
+      setAllowedButtons(ALL_BUTTON_KEYS);
+      return;
+    }
+    try {
+      const svcLen = (t.service_items || []).length;
+      const res = await api.getTaskWorkflowPermissions(String(id), svcLen > 0 ? selectedSvcIdx : undefined);
+      setAllowedButtons(res.allowed_buttons || ALL_BUTTON_KEYS);
+    } catch {
+      setAllowedButtons(ALL_BUTTON_KEYS);
+    }
+  }, [id, t, selectedSvcIdx, isAdmin]);
+
+  useEffect(() => {
+    loadButtonPermissions();
+  }, [loadButtonPermissions]);
 
   const loadChat = useCallback(async () => {
     if (!id) return;
     try {
       const msgs = await api.getTaskChat(String(id));
       setChatMessages(msgs || []);
-    } catch (e) {
-      // User might not have chat access
-    }
+    } catch {}
   }, [id]);
 
   useFocusEffect(useCallback(() => {
@@ -93,7 +128,6 @@ export default function TaskDetail() {
     return () => clearInterval(timer);
   }, [loadChat]);
 
-  // Scroll to chat if opened with openChat=true
   useEffect(() => {
     if (openChat === 'true' && scrollViewRef.current) {
       setTimeout(() => {
@@ -102,32 +136,56 @@ export default function TaskDetail() {
     }
   }, [openChat]);
 
-  const canEdit = isAdmin || user?.role === 'manager' || t?.created_by === user?.user_id || t?.assigned_user === user?.user_id || canWrite(user, 'tasks') || canAction(user, 'tasks', 'edit');
+  const isAssignedToTask = useMemo(() => {
+    if (!t || !user?.user_id) return false;
+    return (
+      t.created_by === user.user_id ||
+      t.assigned_user === user.user_id ||
+      t.assignee_id === user.user_id ||
+      (t.assigned_user_ids || []).includes(user.user_id) ||
+      (t.service_items || []).some((s: any) => s.task_leader_id === user.user_id || s.abm_id === user.user_id)
+    );
+  }, [t, user?.user_id]);
 
-  // Resolve service workflow stages dynamically
+  const canEdit = isAdmin || user?.role === 'manager' || isAssignedToTask || canWrite(user, 'tasks') || canAction(user, 'tasks', 'edit');
+
+  const serviceItems: any[] = t?.service_items || [];
+  const activeServiceItem = serviceItems.length > 0 ? (serviceItems[selectedSvcIdx] || serviceItems[0]) : null;
+
+  // Resolve workflow stages dynamically for selected service item or whole task
   const pipelineStages = useMemo(() => {
     if (!t) return DEFAULT_STAGES;
-    const stages = t.workflow_stages || t.stages;
-    if (stages && stages.length > 0) {
-      return stages.map((s: any, idx: number) => ({
+    const rawStages = activeServiceItem?.workflow_stages?.length
+      ? activeServiceItem.workflow_stages
+      : (t.workflow_stages?.length ? t.workflow_stages : t.stages);
+    if (rawStages && rawStages.length > 0) {
+      return rawStages.map((s: any, idx: number) => ({
         index: idx,
         order: s.order ?? idx,
         name: s.name,
-        short: s.role || s.name.slice(0, 10),
-        role: s.role || 'Team',
+        short: s.post || s.role || s.name.slice(0, 10),
+        role: s.post || s.role || 'Team',
+        post: s.post || s.role || 'Team',
+        employee_name: s.employee_name || null,
+        action_performed: s.action_performed || s.description || null,
         description: s.description,
       }));
     }
     return DEFAULT_STAGES;
-  }, [t]);
+  }, [t, activeServiceItem]);
 
-  const currentStageIdx = t?.current_stage_index ?? 0;
-  const isCompleted = t?.status === 'completed';
-  const isRejected = t?.status === 'rejected';
+  const currentStageIdx = activeServiceItem
+    ? (activeServiceItem.current_stage_index ?? 0)
+    : (t?.current_stage_index ?? 0);
+  const activeStatus = (activeServiceItem ? activeServiceItem.status : t?.status) || 'todo';
+  const isCompleted = activeStatus === 'done' || activeStatus === 'completed';
+  const isRejected = activeStatus === 'rejected';
+
+  const hasBtn = (btnKey: string) => isAdmin || allowedButtons.includes(btnKey);
 
   const performWorkflowAction = async (actionType: string) => {
-    if ((actionType === 'reject' || actionType === 'return') && !actionRemarks.trim()) {
-      Alert.alert('Remarks Required', `Please enter a mandatory reason/remarks to ${actionType} this task.`);
+    if ((actionType === 'reject' || actionType === 'back_previous_level') && !actionRemarks.trim()) {
+      notify('Remarks Required', `Please enter remarks to ${actionType.replace(/_/g, ' ')}.`);
       return;
     }
     setActionBusy(true);
@@ -135,6 +193,7 @@ export default function TaskDetail() {
       const payload: any = { action: actionType, remarks: actionRemarks.trim() || undefined };
       if (actionTargetStage !== null) payload.target_stage_index = actionTargetStage;
       if (actionTargetAssignee) payload.assigned_user_id = actionTargetAssignee;
+      if (serviceItems.length > 0) payload.service_item_index = selectedSvcIdx;
 
       await api.post(`/tasks-workflow/${id}/action`, payload);
       setActionModal(null);
@@ -142,11 +201,23 @@ export default function TaskDetail() {
       setActionTargetStage(null);
       setActionTargetAssignee(null);
       await Promise.all([load(), loadChat()]);
-      notify('Success', `Task ${actionType.toUpperCase()} action executed.`);
+      notify('Success', `Action "${actionType.replace(/_/g, ' ').toUpperCase()}" executed.`);
     } catch (e: any) {
-      Alert.alert('Action Failed', e?.message || 'Try again');
+      notify('Action Failed', e?.message || 'Permission or validation error');
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handleDeleteCurrentTask = async () => {
+    const ok = await confirm('Delete Task?', `${t.task_id || t.task_no || t.title} delete kar diya jayega.`, { confirmText: 'Delete', destructive: true });
+    if (!ok) return;
+    try {
+      await api.del(`/tasks/${id}`);
+      notify('Deleted', 'Task deleted successfully.');
+      router.back();
+    } catch (e: any) {
+      notify('Failed', e?.message || 'Permission denied');
     }
   };
 
@@ -160,7 +231,7 @@ export default function TaskDetail() {
       await loadChat();
       setTimeout(() => chatScrollRef.current?.scrollToEnd({ animated: true }), 100);
     } catch (e: any) {
-      Alert.alert('Chat Failed', e?.message || 'Unable to send message');
+      notify('Chat Failed', e?.message || 'Unable to send message');
     } finally {
       setChatSending(false);
     }
@@ -180,7 +251,7 @@ export default function TaskDetail() {
       setParticipantsModal(false);
       await Promise.all([load(), loadChat()]);
     } catch (e: any) {
-      Alert.alert('Failed', e?.message || 'Could not update participants');
+      notify('Failed', e?.message || 'Could not update participants');
     } finally {
       setSavingParticipants(false);
     }
@@ -259,7 +330,7 @@ export default function TaskDetail() {
               </Pressable>
             ) : null}
 
-            {canEdit ? (
+            {(canEdit && hasBtn('edit')) ? (
               <Pressable
                 testID="edit-task-hdr"
                 hitSlop={8}
@@ -269,16 +340,11 @@ export default function TaskDetail() {
               </Pressable>
             ) : null}
 
-            {isAdmin ? (
+            {(isAdmin || hasBtn('delete')) ? (
               <Pressable
                 testID="del-task-hdr"
                 hitSlop={8}
-                onPress={async () => {
-                  const ok = await confirm('Delete Task?', `${t.task_id || t.title} delete kar diya jayega.`, { confirmText: 'Delete', destructive: true });
-                  if (!ok) return;
-                  try { await api.del(`/tasks/${id}`); router.back(); }
-                  catch (e: any) { notify('Failed', e?.message || 'Try again'); }
-                }}
+                onPress={handleDeleteCurrentTask}
               >
                 <Ionicons name="trash-outline" size={22} color={colors.error} />
               </Pressable>
@@ -331,7 +397,6 @@ export default function TaskDetail() {
             ) : null}
           </View>
 
-          {/* Monetary Amounts Bar strictly formatted as Display as: ₹<amount> */}
           {((t.total_amount || 0) > 0 || (t.dues_amount || 0) > 0 || isPayTask) && (
             <View style={styles.amountsRow}>
               <View style={styles.amount}>
@@ -353,21 +418,84 @@ export default function TaskDetail() {
         </Card>
 
         {/* ============================================================== */}
+        {/* Multi-Service Picker (1 Voucher = 1 Task, Multiple Leaders)    */}
+        {/* ============================================================== */}
+        {!isPayTask && serviceItems.length > 0 && (
+          <Card>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+              <View>
+                <Text style={styles.sectionTitle}>
+                  Voucher Services ({serviceItems.length}) — Select Task to Execute
+                </Text>
+                <Text style={styles.muted}>
+                  Ek hi Voucher Task ({t.task_no || t.task_id}) ke andar sabhi services aur unke Task Leaders listed hain.
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ gap: 8 }}>
+              {serviceItems.map((si: any, idx: number) => {
+                const isSel = selectedSvcIdx === idx;
+                const isMySvc = si.task_leader_id === user?.user_id || si.abm_id === user?.user_id;
+                const stColor = (si.status === 'done' || si.status === 'completed') ? '#059669' : si.status === 'doing' ? '#2563EB' : '#D97706';
+                return (
+                  <Pressable
+                    key={idx}
+                    onPress={() => setSelectedSvcIdx(idx)}
+                    style={[
+                      styles.svcItemCard,
+                      isSel && styles.svcItemCardSelected
+                    ]}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                      <View style={[styles.svcIdxBadge, isSel && { backgroundColor: colors.brandPrimary }]}>
+                        <Text style={[styles.svcIdxText, isSel && { color: '#FFF' }]}>{idx + 1}</Text>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <Text style={[styles.svcItemTitle, isSel && { color: colors.brandPrimary }]}>{si.service_name}</Text>
+                          {isMySvc && (
+                            <View style={styles.myTaskBadge}>
+                              <Text style={styles.myTaskBadgeText}>YOUR ASSIGNED TASK</Text>
+                            </View>
+                          )}
+                        </View>
+                        <Text style={styles.svcItemMeta}>
+                          Task Leader: <Text style={{ fontWeight: '700', color: '#0F172A' }}>{si.task_leader_name || 'Unassigned'}</Text>
+                          {si.task_leader_post ? ` (${si.task_leader_post})` : ''}
+                          {si.abm_name ? ` • ABM: ${si.abm_name}` : ''}
+                        </Text>
+                        <Text style={styles.svcItemMeta}>
+                          Current Stage: {si.current_stage_name || 'Stage 1'}
+                        </Text>
+                      </View>
+                    </View>
+                    <View style={[styles.svcStatusPill, { backgroundColor: stColor + '15' }]}>
+                      <Text style={[styles.svcStatusText, { color: stColor }]}>{(si.status || 'todo').toUpperCase()}</Text>
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </Card>
+        )}
+
+        {/* ============================================================== */}
         {/* Per-Service Defined Workflow Stepper Chart Engine              */}
         {/* ============================================================== */}
         <Card>
           <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: spacing.sm }}>
             <View style={{ flex: 1 }}>
               <Text style={styles.sectionTitle}>
-                {t.service_name || 'Service'} Workflow Stepper Chart
+                {activeServiceItem ? activeServiceItem.service_name : (t.service_name || 'Service')} — Workflow Stepper Chart
               </Text>
               <Text style={styles.muted}>
-                Current Stage: <Text style={{ fontWeight: '800', color: colors.brandPrimary }}>{pipelineStages[currentStageIdx]?.name || 'Completed'}</Text>
+                Current Stage: <Text style={{ fontWeight: '800', color: colors.brandPrimary }}>{pipelineStages[currentStageIdx]?.name || (isCompleted ? 'Finished' : 'Stage 1')}</Text>
               </Text>
             </View>
             <View style={[styles.stageBadge, { backgroundColor: isCompleted ? '#DCFCE7' : isRejected ? '#FEE2E2' : '#FEF3C7' }]}>
               <Text style={[styles.stageBadgeText, { color: isCompleted ? '#059669' : isRejected ? '#DC2626' : '#B45309' }]}>
-                {isCompleted ? 'Completed ✓' : isRejected ? 'Rejected ✕' : `Stage ${currentStageIdx + 1} of ${pipelineStages.length}`}
+                {isCompleted ? 'Finished ✓' : isRejected ? 'Rejected ✕' : `Stage ${currentStageIdx + 1} of ${pipelineStages.length}`}
               </Text>
             </View>
           </View>
@@ -400,9 +528,15 @@ export default function TaskDetail() {
                       <Text style={[styles.stageName, isCurrent && styles.stageNameCurrent]} numberOfLines={2}>
                         {s.name}
                       </Text>
+                      {s.employee_name ? (
+                        <Text style={styles.stageEmpText} numberOfLines={1}>{s.employee_name}</Text>
+                      ) : null}
                       <View style={styles.roleTag}>
-                        <Text style={styles.roleTagText}>{s.role || 'Team'}</Text>
+                        <Text style={styles.roleTagText}>{s.post || s.role || 'Team'}</Text>
                       </View>
+                      {s.action_performed ? (
+                        <Text style={styles.stageActionPerformedText} numberOfLines={2}>{s.action_performed}</Text>
+                      ) : null}
                     </View>
                     {idx < pipelineStages.length - 1 && (
                       <View style={[styles.connector, isPassed && styles.connectorPassed]} />
@@ -413,62 +547,85 @@ export default function TaskDetail() {
             </View>
           </ScrollView>
 
-          {/* Workflow Action Buttons (Approved to Next, Forward, Back, Edit, Reject) */}
-          {canEdit && !isCompleted && !isRejected && (
+          {/* Workflow Action Buttons (Controlled by Admin User Command) */}
+          {canEdit && (
             <View style={styles.workflowActionRow}>
-              {/* (1) Approved to Next */}
-              <Pressable
-                testID="btn-action-approve"
-                style={[styles.workflowBtn, { backgroundColor: '#059669' }]}
-                onPress={() => setActionModal('approve')}
-              >
-                <Ionicons name="checkmark-circle" size={16} color="#FFF" />
-                <Text style={styles.workflowBtnText}>
-                  {currentStageIdx === pipelineStages.length - 1 ? 'Final Approve' : 'Approved to Next'}
-                </Text>
-              </Pressable>
-
-              {/* (2) Forward to Next / Target Stage */}
-              <Pressable
-                testID="btn-action-forward"
-                style={[styles.workflowBtn, { backgroundColor: '#2563EB' }]}
-                onPress={() => setActionModal('forward')}
-              >
-                <Ionicons name="arrow-forward-circle" size={16} color="#FFF" />
-                <Text style={styles.workflowBtnText}>Forward</Text>
-              </Pressable>
-
-              {/* (3) Back / Return to Previous Stage */}
-              {currentStageIdx > 0 && (
+              {!isCompleted && !isRejected && hasBtn('send_next_level') && (
                 <Pressable
-                  testID="btn-action-back"
-                  style={[styles.workflowBtn, { backgroundColor: '#D97706' }]}
-                  onPress={() => setActionModal('return')}
+                  testID="btn-action-send-next"
+                  style={[styles.workflowBtn, { backgroundColor: '#059669' }]}
+                  onPress={() => setActionModal('send_next_level')}
                 >
-                  <Ionicons name="return-down-back" size={16} color="#FFF" />
-                  <Text style={styles.workflowBtnText}>Back</Text>
+                  <Ionicons name="arrow-forward-circle" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Send Next Level</Text>
                 </Pressable>
               )}
 
-              {/* (4) Edit Task Details */}
-              <Pressable
-                testID="btn-action-edit"
-                style={[styles.workflowBtn, { backgroundColor: '#6366F1' }]}
-                onPress={() => router.push({ pathname: '/tasks/new', params: { edit_id: id } } as any)}
-              >
-                <Ionicons name="create-outline" size={16} color="#FFF" />
-                <Text style={styles.workflowBtnText}>Edit</Text>
-              </Pressable>
+              {!isCompleted && !isRejected && currentStageIdx > 0 && hasBtn('back_previous_level') && (
+                <Pressable
+                  testID="btn-action-back-prev"
+                  style={[styles.workflowBtn, { backgroundColor: '#D97706' }]}
+                  onPress={() => setActionModal('back_previous_level')}
+                >
+                  <Ionicons name="return-down-back" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Back Previous Level</Text>
+                </Pressable>
+              )}
 
-              {/* (5) Reject Task with Mandatory Remarks */}
-              <Pressable
-                testID="btn-action-reject"
-                style={[styles.workflowBtn, { backgroundColor: '#DC2626' }]}
-                onPress={() => setActionModal('reject')}
-              >
-                <Ionicons name="close-circle" size={16} color="#FFF" />
-                <Text style={styles.workflowBtnText}>Reject</Text>
-              </Pressable>
+              {!isCompleted && !isRejected && hasBtn('finish') && (
+                <Pressable
+                  testID="btn-action-finish"
+                  style={[styles.workflowBtn, { backgroundColor: '#10B981' }]}
+                  onPress={() => setActionModal('finish')}
+                >
+                  <Ionicons name="checkmark-done-circle" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Finish</Text>
+                </Pressable>
+              )}
+
+              {(isCompleted || isRejected) && hasBtn('reopen') && (
+                <Pressable
+                  testID="btn-action-reopen"
+                  style={[styles.workflowBtn, { backgroundColor: '#7C3AED' }]}
+                  onPress={() => setActionModal('reopen')}
+                >
+                  <Ionicons name="refresh-circle" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Reopen</Text>
+                </Pressable>
+              )}
+
+              {hasBtn('update') && (
+                <Pressable
+                  testID="btn-action-update"
+                  style={[styles.workflowBtn, { backgroundColor: '#0284C7' }]}
+                  onPress={() => setActionModal('update')}
+                >
+                  <Ionicons name="sync-circle" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Update</Text>
+                </Pressable>
+              )}
+
+              {hasBtn('edit') && (
+                <Pressable
+                  testID="btn-action-edit"
+                  style={[styles.workflowBtn, { backgroundColor: '#2563EB' }]}
+                  onPress={() => router.push({ pathname: '/tasks/new', params: { edit_id: id } } as any)}
+                >
+                  <Ionicons name="create-outline" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Edit</Text>
+                </Pressable>
+              )}
+
+              {hasBtn('delete') && (
+                <Pressable
+                  testID="btn-action-delete"
+                  style={[styles.workflowBtn, { backgroundColor: '#DC2626' }]}
+                  onPress={handleDeleteCurrentTask}
+                >
+                  <Ionicons name="trash-outline" size={16} color="#FFF" />
+                  <Text style={styles.workflowBtnText}>Delete</Text>
+                </Pressable>
+              )}
             </View>
           )}
         </Card>
@@ -502,7 +659,6 @@ export default function TaskDetail() {
             )}
           </View>
 
-          {/* Chat Messages List */}
           <ScrollView
             ref={chatScrollRef}
             style={styles.chatScroll}
@@ -534,7 +690,6 @@ export default function TaskDetail() {
                 return (
                   <View key={msg.id} style={[styles.chatBubbleRow, isMine ? styles.chatRowMine : styles.chatRowOther]}>
                     <View style={[styles.chatBubble, isMine ? styles.chatBubbleMine : styles.chatBubbleOther]}>
-                      {/* Sender details */}
                       <View style={styles.senderHeader}>
                         <Text style={[styles.senderName, isMine && { color: '#FFF' }]}>
                           {isMine ? 'You' : msg.sender_name}
@@ -543,11 +698,7 @@ export default function TaskDetail() {
                           <Text style={styles.roleBadgeText}>{(msg.sender_role || 'user').toUpperCase()}</Text>
                         </View>
                       </View>
-
-                      {/* Message Text */}
                       <Text style={[styles.messageText, isMine && { color: '#FFF' }]}>{msg.message}</Text>
-
-                      {/* Timestamp */}
                       <Text style={[styles.msgTime, isMine ? { color: '#E0E7FF' } : { color: colors.muted }]}>
                         {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </Text>
@@ -558,7 +709,6 @@ export default function TaskDetail() {
             )}
           </ScrollView>
 
-          {/* Chat Input Bar */}
           <View style={styles.chatInputBar}>
             <TextInput
               style={styles.chatTextInput}
@@ -656,17 +806,18 @@ export default function TaskDetail() {
               {workflowHistory.slice().reverse().map((h: any, idx: number) => (
                 <View key={h.id || idx} style={styles.historyRow}>
                   <View style={[styles.historyBadge, {
-                    backgroundColor: h.action === 'approve' ? '#DCFCE7' : h.action === 'reject' ? '#FEE2E2' : h.action === 'return' ? '#FEF3C7' : '#EFF6FF'
+                    backgroundColor: (h.action === 'finish' || h.action === 'send_next_level' || h.action === 'approve') ? '#DCFCE7' : h.action === 'reject' ? '#FEE2E2' : (h.action === 'back_previous_level' || h.action === 'return') ? '#FEF3C7' : '#EFF6FF'
                   }]}>
                     <Text style={[styles.historyBadgeText, {
-                      color: h.action === 'approve' ? '#059669' : h.action === 'reject' ? '#DC2626' : h.action === 'return' ? '#D97706' : '#2563EB'
+                      color: (h.action === 'finish' || h.action === 'send_next_level' || h.action === 'approve') ? '#059669' : h.action === 'reject' ? '#DC2626' : (h.action === 'back_previous_level' || h.action === 'return') ? '#D97706' : '#2563EB'
                     }]}>
-                      {h.action.toUpperCase()}
+                      {String(h.action || '').replace(/_/g, ' ').toUpperCase()}
                     </Text>
                   </View>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.historyActor}>
                       {h.action_by_name} <Text style={{ color: colors.muted, fontWeight: '500' }}>({h.action_by_role})</Text>
+                      {h.service_name ? <Text style={{ color: colors.brandPrimary }}> • {h.service_name}</Text> : null}
                     </Text>
                     <Text style={styles.historyTransition}>
                       {h.from_stage} → {h.to_stage}
@@ -682,16 +833,18 @@ export default function TaskDetail() {
       </ScrollView>
 
       {/* ============================================================== */}
-      {/* Workflow Action Modal (Approve, Forward, Back, Reject)          */}
+      {/* Workflow Action Modal                                          */}
       {/* ============================================================== */}
       <Modal visible={!!actionModal} animationType="fade" transparent onRequestClose={() => setActionModal(null)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.actionModalCard}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
-                {actionModal === 'approve' ? 'Approved to Next Stage' :
-                 actionModal === 'forward' ? 'Forward Task' :
-                 actionModal === 'return' ? 'Back / Return to Previous Stage' :
+                {actionModal === 'send_next_level' ? 'Send Next Level' :
+                 actionModal === 'back_previous_level' ? 'Back Previous Level' :
+                 actionModal === 'finish' ? 'Finish Workflow' :
+                 actionModal === 'reopen' ? 'Reopen Workflow' :
+                 actionModal === 'update' ? 'Update Progress / Stage' :
                  'Reject Task'}
               </Text>
               <Pressable onPress={() => setActionModal(null)} hitSlop={10}>
@@ -700,10 +853,9 @@ export default function TaskDetail() {
             </View>
 
             <View style={{ padding: spacing.lg, gap: spacing.md }}>
-              {/* Optional: Target stage picker if forward */}
-              {actionModal === 'forward' && (
+              {actionModal === 'update' && (
                 <View>
-                  <Text style={styles.formLabel}>Select Target Stage</Text>
+                  <Text style={styles.formLabel}>Target Stage (Optional)</Text>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginTop: 6 }}>
                     {pipelineStages.map((stg: any, sIdx: number) => (
                       <Pressable
@@ -720,10 +872,9 @@ export default function TaskDetail() {
                 </View>
               )}
 
-              {/* Optional: Re-assign employee if forward */}
-              {actionModal === 'forward' && employees.length > 0 && (
+              {actionModal === 'update' && employees.length > 0 && (
                 <View>
-                  <Text style={styles.formLabel}>Forward to Employee (Optional)</Text>
+                  <Text style={styles.formLabel}>Reassign Employee (Optional)</Text>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginTop: 6 }}>
                     {employees.map((emp: any) => (
                       <Pressable
@@ -741,19 +892,13 @@ export default function TaskDetail() {
               )}
 
               <Text style={styles.formLabel}>
-                {actionModal === 'reject' || actionModal === 'return'
+                {actionModal === 'reject' || actionModal === 'back_previous_level'
                   ? 'Reason / Remarks (Mandatory) *'
-                  : 'Remarks / Notes (Optional)'}
+                  : 'Remarks / Action Notes (Optional)'}
               </Text>
               <TextInput
                 style={styles.modalTextInput}
-                placeholder={
-                  actionModal === 'reject'
-                    ? 'State reasons for rejection...'
-                    : actionModal === 'return'
-                    ? 'Explain why task is sent back for correction...'
-                    : 'Enter approval or forward remarks...'
-                }
+                placeholder="Enter action notes or remarks..."
                 multiline
                 numberOfLines={3}
                 value={actionRemarks}
@@ -764,7 +909,7 @@ export default function TaskDetail() {
               <View style={{ flexDirection: 'row', gap: 10, marginTop: spacing.sm }}>
                 <SecondaryButton label="Cancel" onPress={() => setActionModal(null)} style={{ flex: 1 }} />
                 <PrimaryButton
-                  label={actionBusy ? 'Processing...' : 'Confirm Action'}
+                  label={actionBusy ? 'Processing...' : 'Confirm'}
                   onPress={() => performWorkflowAction(actionModal!)}
                   loading={actionBusy}
                   style={{ flex: 1 }}
@@ -775,9 +920,7 @@ export default function TaskDetail() {
         </View>
       </Modal>
 
-      {/* ============================================================== */}
-      {/* Admin Manage Chat Participants Modal                           */}
-      {/* ============================================================== */}
+      {/* Admin Manage Chat Participants Modal */}
       <Modal visible={participantsModal} animationType="slide" transparent onRequestClose={() => setParticipantsModal(false)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.actionModalCard}>
@@ -812,7 +955,7 @@ export default function TaskDetail() {
                       />
                       <View style={{ flex: 1 }}>
                         <Text style={styles.participantName}>{emp.name}</Text>
-                        <Text style={styles.participantRole}>{emp.role || 'Employee'}</Text>
+                        <Text style={styles.participantRole}>{emp.role || emp.designation || 'Employee'}</Text>
                       </View>
                     </Pressable>
                   );
@@ -858,14 +1001,42 @@ const styles = StyleSheet.create({
   amountLbl: { color: colors.muted, fontSize: 11, fontWeight: '600' },
   amountVal: { fontWeight: '800', fontSize: font.sm, marginTop: 2, color: colors.onSurface },
 
+  // Multi-Service Selector Cards
+  svcItemCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 10,
+    borderRadius: radius.md,
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC',
+    gap: 8,
+  },
+  svcItemCardSelected: {
+    borderColor: colors.brandPrimary,
+    backgroundColor: '#EFF6FF',
+  },
+  svcIdxBadge: {
+    width: 24, height: 24, borderRadius: 12,
+    backgroundColor: '#CBD5E1', alignItems: 'center', justifyContent: 'center',
+  },
+  svcIdxText: { fontSize: 11, fontWeight: '800', color: '#334155' },
+  svcItemTitle: { fontSize: 13, fontWeight: '800', color: '#0F172A' },
+  myTaskBadge: { backgroundColor: '#DCFCE7', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4 },
+  myTaskBadgeText: { fontSize: 9, fontWeight: '900', color: '#059669' },
+  svcItemMeta: { fontSize: 11, color: colors.muted, marginTop: 2 },
+  svcStatusPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill },
+  svcStatusText: { fontSize: 10, fontWeight: '800' },
+
   sectionTitle: { fontSize: font.base, fontWeight: '800', color: colors.onSurface },
   stageBadge: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: radius.pill },
   stageBadgeText: { fontSize: 11, fontWeight: '800' },
 
   // Stepper Graphic
   workflowScroll: { paddingVertical: spacing.sm },
-  stepperContainer: { flexDirection: 'row', alignItems: 'center', paddingVertical: spacing.sm },
-  stageCol: { alignItems: 'center', width: 90 },
+  stepperContainer: { flexDirection: 'row', alignItems: 'flex-start', paddingVertical: spacing.sm },
+  stageCol: { alignItems: 'center', width: 110, paddingHorizontal: 4 },
   stageNode: { width: 36, height: 36, borderRadius: 18, borderWidth: 2, borderColor: '#CBD5E1', backgroundColor: '#F8FAFC', alignItems: 'center', justifyContent: 'center' },
   nodePassed: { backgroundColor: '#059669', borderColor: '#059669' },
   nodeCurrent: { backgroundColor: colors.brandPrimary, borderColor: colors.brandPrimary },
@@ -873,9 +1044,11 @@ const styles = StyleSheet.create({
   nodeNum: { fontSize: 12, fontWeight: '800', color: '#64748B' },
   stageName: { fontSize: 11, color: '#64748B', fontWeight: '700', textAlign: 'center', marginTop: 4 },
   stageNameCurrent: { color: colors.brandPrimary, fontWeight: '900' },
+  stageEmpText: { fontSize: 10, color: '#0F172A', fontWeight: '800', marginTop: 2, textAlign: 'center' },
   roleTag: { backgroundColor: '#F1F5F9', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4, marginTop: 2 },
   roleTagText: { fontSize: 9, color: '#475569', fontWeight: '700' },
-  connector: { width: 30, height: 3, backgroundColor: '#E2E8F0', marginTop: -24 },
+  stageActionPerformedText: { fontSize: 9, color: colors.muted, textAlign: 'center', marginTop: 2 },
+  connector: { width: 26, height: 3, backgroundColor: '#E2E8F0', marginTop: 17 },
   connectorPassed: { backgroundColor: '#059669' },
 
   // Workflow Action Row
