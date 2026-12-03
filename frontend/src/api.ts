@@ -390,7 +390,7 @@ export const api = {
     return request<any>(`/service-workflows/${wid}`, { method: 'DELETE' });
   },
   getServiceAssignmentOptions: async () => {
-    return request<{ staff: any[]; posts: any[] }>('/services/assignment-options');
+    return request<{ staff: any[]; posts: any[]; branches: any[] }>('/services/assignment-options');
   },
   getTaskWorkflowPermissions: async (tid: string, serviceItemIndex?: number) => {
     const q = serviceItemIndex !== undefined ? `?service_item_index=${serviceItemIndex}` : '';

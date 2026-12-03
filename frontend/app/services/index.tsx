@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo, useState } from 'react';
-import { View, Text, StyleSheet, FlatList, Pressable, Modal, KeyboardAvoidingView, Platform, ScrollView, Alert, TextInput } from 'react-native';
+import { View, Text, StyleSheet, FlatList, Pressable, Modal, KeyboardAvoidingView, Platform, ScrollView, TextInput } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing, radius, font } from '@/src/theme';
@@ -17,6 +17,8 @@ type StaffAssignEntry = {
   name: string;
   post: string;
   post_id?: string | null;
+  branch_id?: string | null;
+  branch_name?: string | null;
 };
 
 type ServiceForm = {
@@ -27,6 +29,8 @@ type ServiceForm = {
   rate: string;
   gst_percent: string;
   sac_hsn: string;
+  branch_id?: string | null;
+  branch_name: string;
   status: string;
   assistant_branch_managers: StaffAssignEntry[];
   task_leaders: StaffAssignEntry[];
@@ -38,6 +42,8 @@ const emptyService: ServiceForm = {
   rate: '',
   gst_percent: '18',
   sac_hsn: '998313',
+  branch_id: null,
+  branch_name: '',
   status: 'active',
   assistant_branch_managers: [],
   task_leaders: [],
@@ -52,30 +58,39 @@ export default function ServicesScreen() {
   const [services, setServices] = useState<any[] | null>(null);
   const [staffOptions, setStaffOptions] = useState<any[]>([]);
   const [postOptions, setPostOptions] = useState<any[]>([]);
+  const [branchOptions, setBranchOptions] = useState<any[]>([]);
   const [search, setSearch] = useState('');
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<ServiceForm>(emptyService);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [svcBranchPickerOpen, setSvcBranchPickerOpen] = useState(false);
 
-  // Staff Entry Draft Editor inside Modal for ABM & Task Leader
+  // Staff Entry Draft Editor inside Modal for ABM
   const [abmDraftName, setAbmDraftName] = useState('');
   const [abmDraftPost, setAbmDraftPost] = useState('Assistant Branch Manager');
+  const [abmDraftBranchName, setAbmDraftBranchName] = useState('');
+  const [abmDraftBranchId, setAbmDraftBranchId] = useState<string | null>(null);
   const [abmDraftUserId, setAbmDraftUserId] = useState<string | null>(null);
   const [abmDraftEmpId, setAbmDraftEmpId] = useState<string | null>(null);
   const [abmDraftPostId, setAbmDraftPostId] = useState<string | null>(null);
   const [editingAbmId, setEditingAbmId] = useState<string | null>(null);
   const [abmPickerOpen, setAbmPickerOpen] = useState(false);
   const [abmPostPickerOpen, setAbmPostPickerOpen] = useState(false);
+  const [abmBranchPickerOpen, setAbmBranchPickerOpen] = useState(false);
 
+  // Staff Entry Draft Editor inside Modal for Task Leader
   const [tlDraftName, setTlDraftName] = useState('');
   const [tlDraftPost, setTlDraftPost] = useState('Task Leader');
+  const [tlDraftBranchName, setTlDraftBranchName] = useState('');
+  const [tlDraftBranchId, setTlDraftBranchId] = useState<string | null>(null);
   const [tlDraftUserId, setTlDraftUserId] = useState<string | null>(null);
   const [tlDraftEmpId, setTlDraftEmpId] = useState<string | null>(null);
   const [tlDraftPostId, setTlDraftPostId] = useState<string | null>(null);
   const [editingTlId, setEditingTlId] = useState<string | null>(null);
   const [tlPickerOpen, setTlPickerOpen] = useState(false);
   const [tlPostPickerOpen, setTlPostPickerOpen] = useState(false);
+  const [tlBranchPickerOpen, setTlBranchPickerOpen] = useState(false);
 
   const [staffSearchQuery, setStaffSearchQuery] = useState('');
 
@@ -85,11 +100,12 @@ export default function ServicesScreen() {
       if (search.trim()) url += `?q=${encodeURIComponent(search.trim())}`;
       const [data, opts] = await Promise.all([
         api.get<any[]>(url),
-        api.getServiceAssignmentOptions().catch(() => ({ staff: [], posts: [] })),
+        api.getServiceAssignmentOptions().catch(() => ({ staff: [], posts: [], branches: [] })),
       ]);
       setServices(data);
       setStaffOptions(opts?.staff || []);
       setPostOptions(opts?.posts || []);
+      setBranchOptions(opts?.branches || []);
     } catch {
       setServices([]);
     }
@@ -103,28 +119,37 @@ export default function ServicesScreen() {
     return staffOptions.filter(s =>
       (s.name && s.name.toLowerCase().includes(q)) ||
       (s.post && s.post.toLowerCase().includes(q)) ||
+      (s.branch_name && s.branch_name.toLowerCase().includes(q)) ||
       (s.email && s.email.toLowerCase().includes(q))
     );
   }, [staffOptions, staffSearchQuery]);
 
   const resetDrafts = () => {
+    setSvcBranchPickerOpen(false);
+
     setAbmDraftName('');
     setAbmDraftPost('Assistant Branch Manager');
+    setAbmDraftBranchName('');
+    setAbmDraftBranchId(null);
     setAbmDraftUserId(null);
     setAbmDraftEmpId(null);
     setAbmDraftPostId(null);
     setEditingAbmId(null);
     setAbmPickerOpen(false);
     setAbmPostPickerOpen(false);
+    setAbmBranchPickerOpen(false);
 
     setTlDraftName('');
     setTlDraftPost('Task Leader');
+    setTlDraftBranchName('');
+    setTlDraftBranchId(null);
     setTlDraftUserId(null);
     setTlDraftEmpId(null);
     setTlDraftPostId(null);
     setEditingTlId(null);
     setTlPickerOpen(false);
     setTlPostPickerOpen(false);
+    setTlBranchPickerOpen(false);
     setStaffSearchQuery('');
   };
 
@@ -144,6 +169,8 @@ export default function ServicesScreen() {
       rate: String(s.rate || 0),
       gst_percent: String(s.gst_percent || 18),
       sac_hsn: s.sac_hsn || '998313',
+      branch_id: s.branch_id || null,
+      branch_name: s.branch_name || '',
       status: s.status || 'active',
       assistant_branch_managers: (s.assistant_branch_managers || []).map((x: any) => ({ ...x, id: x.id || uid8() })),
       task_leaders: (s.task_leaders || []).map((x: any) => ({ ...x, id: x.id || uid8() })),
@@ -166,6 +193,8 @@ export default function ServicesScreen() {
       name: abmDraftName.trim(),
       post: abmDraftPost.trim() || 'Assistant Branch Manager',
       post_id: abmDraftPostId,
+      branch_id: abmDraftBranchId,
+      branch_name: abmDraftBranchName.trim() || form.branch_name.trim() || '',
     };
     setForm(prev => ({
       ...prev,
@@ -175,6 +204,8 @@ export default function ServicesScreen() {
     }));
     setAbmDraftName('');
     setAbmDraftPost('Assistant Branch Manager');
+    setAbmDraftBranchName('');
+    setAbmDraftBranchId(null);
     setAbmDraftUserId(null);
     setAbmDraftEmpId(null);
     setAbmDraftPostId(null);
@@ -186,6 +217,8 @@ export default function ServicesScreen() {
     setEditingAbmId(entry.id);
     setAbmDraftName(entry.name);
     setAbmDraftPost(entry.post || 'Assistant Branch Manager');
+    setAbmDraftBranchName(entry.branch_name || '');
+    setAbmDraftBranchId(entry.branch_id || null);
     setAbmDraftUserId(entry.user_id || null);
     setAbmDraftEmpId(entry.employee_id || null);
     setAbmDraftPostId(entry.post_id || null);
@@ -199,6 +232,7 @@ export default function ServicesScreen() {
     if (editingAbmId === entryId) {
       setEditingAbmId(null);
       setAbmDraftName('');
+      setAbmDraftBranchName('');
     }
   };
 
@@ -215,6 +249,8 @@ export default function ServicesScreen() {
       name: tlDraftName.trim(),
       post: tlDraftPost.trim() || 'Task Leader',
       post_id: tlDraftPostId,
+      branch_id: tlDraftBranchId,
+      branch_name: tlDraftBranchName.trim() || form.branch_name.trim() || '',
     };
     setForm(prev => ({
       ...prev,
@@ -224,6 +260,8 @@ export default function ServicesScreen() {
     }));
     setTlDraftName('');
     setTlDraftPost('Task Leader');
+    setTlDraftBranchName('');
+    setTlDraftBranchId(null);
     setTlDraftUserId(null);
     setTlDraftEmpId(null);
     setTlDraftPostId(null);
@@ -235,6 +273,8 @@ export default function ServicesScreen() {
     setEditingTlId(entry.id);
     setTlDraftName(entry.name);
     setTlDraftPost(entry.post || 'Task Leader');
+    setTlDraftBranchName(entry.branch_name || '');
+    setTlDraftBranchId(entry.branch_id || null);
     setTlDraftUserId(entry.user_id || null);
     setTlDraftEmpId(entry.employee_id || null);
     setTlDraftPostId(entry.post_id || null);
@@ -248,6 +288,7 @@ export default function ServicesScreen() {
     if (editingTlId === entryId) {
       setEditingTlId(null);
       setTlDraftName('');
+      setTlDraftBranchName('');
     }
   };
 
@@ -268,6 +309,8 @@ export default function ServicesScreen() {
         rate,
         gst_percent,
         sac_hsn: form.sac_hsn.trim(),
+        branch_id: form.branch_id || null,
+        branch_name: form.branch_name.trim() || null,
         status: form.status,
         assistant_branch_managers: form.assistant_branch_managers,
         task_leaders: form.task_leaders,
@@ -279,7 +322,7 @@ export default function ServicesScreen() {
       }
       setShowForm(false);
       await load();
-      notify('Saved', 'Service and auto-assignment settings updated.');
+      notify('Saved', 'Service, Branch & auto-assignment settings updated.');
     } catch (e: any) {
       setErr(e?.message || 'Failed to save service');
     } finally {
@@ -315,7 +358,7 @@ export default function ServicesScreen() {
         <View style={styles.searchBar}>
           <Ionicons name="search" size={18} color={colors.muted} />
           <TextInput
-            placeholder="Search services, SAC/HSN codes, Task Leader, ABM..."
+            placeholder="Search services, Branch Name, SAC/HSN codes, Task Leader, ABM..."
             value={search}
             onChangeText={t => setSearch(t)}
             onSubmitEditing={load}
@@ -357,8 +400,16 @@ export default function ServicesScreen() {
                           {item.status.toUpperCase()}
                         </Text>
                       </View>
+                      {item.branch_name ? (
+                        <View style={styles.branchCardBadge}>
+                          <Ionicons name="business-outline" size={10} color="#0369A1" />
+                          <Text style={styles.branchCardBadgeText}>{item.branch_name}</Text>
+                        </View>
+                      ) : null}
                     </View>
-                    <Text style={styles.serviceCode}>{item.service_id} • SAC/HSN: {item.sac_hsn || '998313'}</Text>
+                    <Text style={styles.serviceCode}>
+                      {item.service_id} • SAC/HSN: {item.sac_hsn || '998313'} • Branch: {item.branch_name || 'All Branches'}
+                    </Text>
                   </View>
 
                   <View style={styles.priceBox}>
@@ -396,7 +447,7 @@ export default function ServicesScreen() {
                         {abms.map((a, i) => (
                           <View key={a.id || i} style={[styles.staffChip, { backgroundColor: '#EEF2FF', borderColor: '#C7D2FE' }]}>
                             <Text style={[styles.staffChipName, { color: '#3730A3' }]}>
-                              {a.name}{a.post ? ` (${a.post})` : ''}
+                              {a.name}{a.post ? ` (${a.post})` : ''}{a.branch_name ? ` • ${a.branch_name}` : ''}
                             </Text>
                           </View>
                         ))}
@@ -416,7 +467,7 @@ export default function ServicesScreen() {
                         {tls.map((t, i) => (
                           <View key={t.id || i} style={[styles.staffChip, { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }]}>
                             <Text style={[styles.staffChipName, { color: '#065F46' }]}>
-                              {t.name}{t.post ? ` (${t.post})` : ''}
+                              {t.name}{t.post ? ` (${t.post})` : ''}{t.branch_name ? ` • ${t.branch_name}` : ''}
                             </Text>
                           </View>
                         ))}
@@ -456,10 +507,62 @@ export default function ServicesScreen() {
                 </View>
               </View>
 
-              <FormInput label="SAC / HSN Code" value={form.sac_hsn} onChangeText={t => setForm(p => ({ ...p, sac_hsn: t }))} placeholder="998313" />
+              <View style={{ flexDirection: 'row', gap: spacing.md }}>
+                <View style={{ flex: 1 }}>
+                  <FormInput label="SAC / HSN Code" value={form.sac_hsn} onChangeText={t => setForm(p => ({ ...p, sac_hsn: t }))} placeholder="998313" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.fieldLabel}>Branch Name</Text>
+                  <Pressable
+                    onPress={() => setSvcBranchPickerOpen(!svcBranchPickerOpen)}
+                    style={styles.pickerTriggerBtn}
+                  >
+                    <Ionicons name="business-outline" size={15} color="#0369A1" />
+                    <Text style={styles.pickerTriggerText} numberOfLines={1}>
+                      {form.branch_name || 'Select Branch (All Branches)'}
+                    </Text>
+                    <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                  </Pressable>
+                  <TextInput
+                    style={[styles.inlineInput, { marginTop: 6 }]}
+                    placeholder="Or type Branch Name..."
+                    value={form.branch_name}
+                    onChangeText={t => setForm(p => ({ ...p, branch_name: t, branch_id: t ? p.branch_id : null }))}
+                  />
+                </View>
+              </View>
+
+              {svcBranchPickerOpen && (
+                <View style={styles.inlineDropdownBox}>
+                  <ScrollView style={{ maxHeight: 140 }} nestedScrollEnabled>
+                    <Pressable
+                      style={styles.dropdownItem}
+                      onPress={() => {
+                        setForm(p => ({ ...p, branch_name: '', branch_id: null }));
+                        setSvcBranchPickerOpen(false);
+                      }}
+                    >
+                      <Text style={styles.dropdownItemTitle}>All Branches (Default)</Text>
+                    </Pressable>
+                    {branchOptions.map((b: any) => (
+                      <Pressable
+                        key={b.id || b.branch_id}
+                        style={styles.dropdownItem}
+                        onPress={() => {
+                          setForm(p => ({ ...p, branch_name: b.name, branch_id: b.branch_id || b.id }));
+                          setSvcBranchPickerOpen(false);
+                        }}
+                      >
+                        <Text style={styles.dropdownItemTitle}>{b.name}</Text>
+                        <Text style={styles.dropdownItemSub}>{b.code || b.city || b.address || ''}</Text>
+                      </Pressable>
+                    ))}
+                  </ScrollView>
+                </View>
+              )}
 
               {/* ===================================================================== */}
-              {/* SECTION A: ASSISTANT BRANCH MANAGER (Name + Post Add / Edit / Delete) */}
+              {/* SECTION A: ASSISTANT BRANCH MANAGER (Name + Post + Branch Name CRUD)  */}
               {/* ===================================================================== */}
               <View style={styles.assignSectionCard}>
                 <View style={styles.assignSectionHdr}>
@@ -467,14 +570,16 @@ export default function ServicesScreen() {
                   <Text style={styles.assignSectionTitle}>Assistant Branch Manager (Add / Edit / Delete)</Text>
                 </View>
 
-                {/* Existing ABM Entries */}
                 {form.assistant_branch_managers.length > 0 && (
                   <View style={{ gap: 6, marginBottom: 8 }}>
                     {form.assistant_branch_managers.map((a) => (
                       <View key={a.id} style={styles.assignedItemRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.assignedItemName}>{a.name}</Text>
-                          <Text style={styles.assignedItemPost}>Post: {a.post || 'Assistant Branch Manager'}</Text>
+                          <Text style={styles.assignedItemPost}>
+                            Post: {a.post || 'Assistant Branch Manager'}
+                            {a.branch_name ? ` • Branch: ${a.branch_name}` : ''}
+                          </Text>
                         </View>
                         <Pressable onPress={() => handleEditAbmEntry(a)} style={styles.miniEditBtn}>
                           <Ionicons name="pencil" size={14} color={colors.brandPrimary} />
@@ -487,11 +592,10 @@ export default function ServicesScreen() {
                   </View>
                 )}
 
-                {/* Draft Add/Edit Row for ABM */}
                 <View style={styles.draftRowBox}>
-                  <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     <Pressable
-                      onPress={() => { setStaffSearchQuery(''); setAbmPickerOpen(!abmPickerOpen); setTlPickerOpen(false); }}
+                      onPress={() => { setStaffSearchQuery(''); setAbmPickerOpen(!abmPickerOpen); setAbmPostPickerOpen(false); setAbmBranchPickerOpen(false); }}
                       style={styles.pickerTriggerBtn}
                     >
                       <Ionicons name="person-add-outline" size={15} color={colors.brandPrimary} />
@@ -502,8 +606,8 @@ export default function ServicesScreen() {
                     </Pressable>
 
                     <Pressable
-                      onPress={() => { setAbmPostPickerOpen(!abmPostPickerOpen); setTlPostPickerOpen(false); }}
-                      style={[styles.pickerTriggerBtn, { flex: 0.9 }]}
+                      onPress={() => { setAbmPostPickerOpen(!abmPostPickerOpen); setAbmPickerOpen(false); setAbmBranchPickerOpen(false); }}
+                      style={styles.pickerTriggerBtn}
                     >
                       <Ionicons name="ribbon-outline" size={14} color="#4F46E5" />
                       <Text style={styles.pickerTriggerText} numberOfLines={1}>
@@ -511,9 +615,20 @@ export default function ServicesScreen() {
                       </Text>
                       <Ionicons name="chevron-down" size={14} color={colors.muted} />
                     </Pressable>
+
+                    <Pressable
+                      onPress={() => { setAbmBranchPickerOpen(!abmBranchPickerOpen); setAbmPickerOpen(false); setAbmPostPickerOpen(false); }}
+                      style={styles.pickerTriggerBtn}
+                    >
+                      <Ionicons name="business-outline" size={14} color="#0369A1" />
+                      <Text style={styles.pickerTriggerText} numberOfLines={1}>
+                        {abmDraftBranchName || 'Select Branch'}
+                      </Text>
+                      <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                    </Pressable>
                   </View>
 
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 6 }}>
                     <TextInput
                       style={[styles.inlineInput, { flex: 1 }]}
                       placeholder="Employee Name"
@@ -522,9 +637,15 @@ export default function ServicesScreen() {
                     />
                     <TextInput
                       style={[styles.inlineInput, { flex: 1 }]}
-                      placeholder="Post / Designation"
+                      placeholder="Post"
                       value={abmDraftPost}
                       onChangeText={setAbmDraftPost}
+                    />
+                    <TextInput
+                      style={[styles.inlineInput, { flex: 1 }]}
+                      placeholder="Branch Name"
+                      value={abmDraftBranchName}
+                      onChangeText={setAbmDraftBranchName}
                     />
                     <Pressable onPress={handleSaveAbmEntry} style={styles.addEntryBtn}>
                       <Ionicons name={editingAbmId ? 'checkmark' : 'add'} size={16} color="#FFF" />
@@ -536,7 +657,7 @@ export default function ServicesScreen() {
                     <View style={styles.inlineDropdownBox}>
                       <TextInput
                         style={styles.dropdownSearch}
-                        placeholder="Search employee name / post..."
+                        placeholder="Search employee name / post / branch..."
                         value={staffSearchQuery}
                         onChangeText={setStaffSearchQuery}
                       />
@@ -548,6 +669,8 @@ export default function ServicesScreen() {
                             onPress={() => {
                               setAbmDraftName(st.name);
                               setAbmDraftPost(st.post || 'Assistant Branch Manager');
+                              setAbmDraftBranchName(st.branch_name || form.branch_name || '');
+                              setAbmDraftBranchId(st.branch_id || null);
                               setAbmDraftUserId(st.user_id || null);
                               setAbmDraftEmpId(st.employee_id || null);
                               setAbmDraftPostId(st.post_id || null);
@@ -582,11 +705,32 @@ export default function ServicesScreen() {
                       </ScrollView>
                     </View>
                   )}
+
+                  {abmBranchPickerOpen && (
+                    <View style={styles.inlineDropdownBox}>
+                      <ScrollView style={{ maxHeight: 140 }} nestedScrollEnabled>
+                        {branchOptions.map((b: any) => (
+                          <Pressable
+                            key={b.id || b.branch_id}
+                            style={styles.dropdownItem}
+                            onPress={() => {
+                              setAbmDraftBranchName(b.name);
+                              setAbmDraftBranchId(b.branch_id || b.id);
+                              setAbmBranchPickerOpen(false);
+                            }}
+                          >
+                            <Text style={styles.dropdownItemTitle}>{b.name}</Text>
+                            <Text style={styles.dropdownItemSub}>{b.code || b.city || ''}</Text>
+                          </Pressable>
+                        ))}
+                      </ScrollView>
+                    </View>
+                  )}
                 </View>
               </View>
 
               {/* ===================================================================== */}
-              {/* SECTION B: TASK LEADER (Name + Post Add / Edit / Delete)              */}
+              {/* SECTION B: TASK LEADER (Name + Post + Branch Name CRUD)               */}
               {/* ===================================================================== */}
               <View style={[styles.assignSectionCard, { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' }]}>
                 <View style={styles.assignSectionHdr}>
@@ -602,7 +746,10 @@ export default function ServicesScreen() {
                       <View key={t.id} style={styles.assignedItemRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.assignedItemName}>{t.name}</Text>
-                          <Text style={styles.assignedItemPost}>Post: {t.post || 'Task Leader'}</Text>
+                          <Text style={styles.assignedItemPost}>
+                            Post: {t.post || 'Task Leader'}
+                            {t.branch_name ? ` • Branch: ${t.branch_name}` : ''}
+                          </Text>
                         </View>
                         <Pressable onPress={() => handleEditTlEntry(t)} style={styles.miniEditBtn}>
                           <Ionicons name="pencil" size={14} color={colors.brandPrimary} />
@@ -616,9 +763,9 @@ export default function ServicesScreen() {
                 )}
 
                 <View style={styles.draftRowBox}>
-                  <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                  <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                     <Pressable
-                      onPress={() => { setStaffSearchQuery(''); setTlPickerOpen(!tlPickerOpen); setAbmPickerOpen(false); }}
+                      onPress={() => { setStaffSearchQuery(''); setTlPickerOpen(!tlPickerOpen); setTlPostPickerOpen(false); setTlBranchPickerOpen(false); }}
                       style={styles.pickerTriggerBtn}
                     >
                       <Ionicons name="person-add-outline" size={15} color="#059669" />
@@ -629,8 +776,8 @@ export default function ServicesScreen() {
                     </Pressable>
 
                     <Pressable
-                      onPress={() => { setTlPostPickerOpen(!tlPostPickerOpen); setAbmPostPickerOpen(false); }}
-                      style={[styles.pickerTriggerBtn, { flex: 0.9 }]}
+                      onPress={() => { setTlPostPickerOpen(!tlPostPickerOpen); setTlPickerOpen(false); setTlBranchPickerOpen(false); }}
+                      style={styles.pickerTriggerBtn}
                     >
                       <Ionicons name="ribbon-outline" size={14} color="#059669" />
                       <Text style={styles.pickerTriggerText} numberOfLines={1}>
@@ -638,9 +785,20 @@ export default function ServicesScreen() {
                       </Text>
                       <Ionicons name="chevron-down" size={14} color={colors.muted} />
                     </Pressable>
+
+                    <Pressable
+                      onPress={() => { setTlBranchPickerOpen(!tlBranchPickerOpen); setTlPickerOpen(false); setTlPostPickerOpen(false); }}
+                      style={styles.pickerTriggerBtn}
+                    >
+                      <Ionicons name="business-outline" size={14} color="#0369A1" />
+                      <Text style={styles.pickerTriggerText} numberOfLines={1}>
+                        {tlDraftBranchName || 'Select Branch'}
+                      </Text>
+                      <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                    </Pressable>
                   </View>
 
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 6 }}>
                     <TextInput
                       style={[styles.inlineInput, { flex: 1 }]}
                       placeholder="Task Leader Name"
@@ -649,9 +807,15 @@ export default function ServicesScreen() {
                     />
                     <TextInput
                       style={[styles.inlineInput, { flex: 1 }]}
-                      placeholder="Post / Designation"
+                      placeholder="Post"
                       value={tlDraftPost}
                       onChangeText={setTlDraftPost}
+                    />
+                    <TextInput
+                      style={[styles.inlineInput, { flex: 1 }]}
+                      placeholder="Branch Name"
+                      value={tlDraftBranchName}
+                      onChangeText={setTlDraftBranchName}
                     />
                     <Pressable onPress={handleSaveTlEntry} style={[styles.addEntryBtn, { backgroundColor: '#059669' }]}>
                       <Ionicons name={editingTlId ? 'checkmark' : 'add'} size={16} color="#FFF" />
@@ -663,7 +827,7 @@ export default function ServicesScreen() {
                     <View style={styles.inlineDropdownBox}>
                       <TextInput
                         style={styles.dropdownSearch}
-                        placeholder="Search employee name / post..."
+                        placeholder="Search employee name / post / branch..."
                         value={staffSearchQuery}
                         onChangeText={setStaffSearchQuery}
                       />
@@ -675,6 +839,8 @@ export default function ServicesScreen() {
                             onPress={() => {
                               setTlDraftName(st.name);
                               setTlDraftPost(st.post || 'Task Leader');
+                              setTlDraftBranchName(st.branch_name || form.branch_name || '');
+                              setTlDraftBranchId(st.branch_id || null);
                               setTlDraftUserId(st.user_id || null);
                               setTlDraftEmpId(st.employee_id || null);
                               setTlDraftPostId(st.post_id || null);
@@ -704,6 +870,27 @@ export default function ServicesScreen() {
                           >
                             <Text style={styles.dropdownItemTitle}>{p.title}</Text>
                             <Text style={styles.dropdownItemSub}>{p.department}</Text>
+                          </Pressable>
+                        ))}
+                      </ScrollView>
+                    </View>
+                  )}
+
+                  {tlBranchPickerOpen && (
+                    <View style={styles.inlineDropdownBox}>
+                      <ScrollView style={{ maxHeight: 140 }} nestedScrollEnabled>
+                        {branchOptions.map((b: any) => (
+                          <Pressable
+                            key={b.id || b.branch_id}
+                            style={styles.dropdownItem}
+                            onPress={() => {
+                              setTlDraftBranchName(b.name);
+                              setTlDraftBranchId(b.branch_id || b.id);
+                              setTlBranchPickerOpen(false);
+                            }}
+                          >
+                            <Text style={styles.dropdownItemTitle}>{b.name}</Text>
+                            <Text style={styles.dropdownItemSub}>{b.code || b.city || ''}</Text>
                           </Pressable>
                         ))}
                       </ScrollView>
@@ -756,6 +943,8 @@ const styles = StyleSheet.create({
   badgeActive: { backgroundColor: colors.success + '15' },
   badgeInactive: { backgroundColor: colors.muted + '20' },
   badgeText: { fontSize: 10, fontWeight: '800' },
+  branchCardBadge: { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 4, backgroundColor: '#E0F2FE' },
+  branchCardBadgeText: { fontSize: 10, fontWeight: '800', color: '#0369A1' },
   priceBox: { alignItems: 'flex-end', marginRight: 6 },
   priceText: { fontSize: font.base, fontWeight: '800', color: colors.brandPrimary },
   gstText: { fontSize: 10, color: colors.muted },

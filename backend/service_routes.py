@@ -15,6 +15,8 @@ class ServiceStaffEntry(BaseModel):
     name: str
     post: Optional[str] = ""
     post_id: Optional[str] = None
+    branch_id: Optional[str] = None
+    branch_name: Optional[str] = None
 
 class Service(BaseModel):
     id: str
@@ -24,6 +26,8 @@ class Service(BaseModel):
     rate: float = 0.0
     gst_percent: float = 18.0
     sac_hsn: Optional[str] = "998313"
+    branch_id: Optional[str] = None
+    branch_name: Optional[str] = None
     status: str = "active"  # active, inactive
     assistant_branch_managers: List[ServiceStaffEntry] = Field(default_factory=list)
     task_leaders: List[ServiceStaffEntry] = Field(default_factory=list)
@@ -36,6 +40,8 @@ class ServiceInput(BaseModel):
     rate: float = 0.0
     gst_percent: float = 18.0
     sac_hsn: Optional[str] = "998313"
+    branch_id: Optional[str] = None
+    branch_name: Optional[str] = None
     status: str = "active"
     assistant_branch_managers: Optional[List[ServiceStaffEntry]] = Field(default_factory=list)
     task_leaders: Optional[List[ServiceStaffEntry]] = Field(default_factory=list)
@@ -46,6 +52,8 @@ class ServiceUpdate(BaseModel):
     rate: Optional[float] = None
     gst_percent: Optional[float] = None
     sac_hsn: Optional[str] = None
+    branch_id: Optional[str] = None
+    branch_name: Optional[str] = None
     status: Optional[str] = None
     assistant_branch_managers: Optional[List[ServiceStaffEntry]] = None
     task_leaders: Optional[List[ServiceStaffEntry]] = None
@@ -130,12 +138,17 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
         if status:
             query["status"] = status
         if q:
-            regex = {"$regex": q.strip(), "$options": "i"}
+            regex = {"$regex": re.escape(q.strip()), "$options": "i"}
             query["$or"] = [
                 {"name": regex},
                 {"service_id": regex},
                 {"sac_hsn": regex},
                 {"description": regex},
+                {"branch_name": regex},
+                {"assistant_branch_managers.name": regex},
+                {"assistant_branch_managers.branch_name": regex},
+                {"task_leaders.name": regex},
+                {"task_leaders.branch_name": regex},
             ]
         docs = await db.services.find(query, {"_id": 0}).sort("created_at", 1).to_list(200)
         return [Service(**d) for d in docs]
@@ -148,19 +161,24 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
 
     @router.get("/assignment-options")
     async def get_assignment_options(current: any = Depends(get_current_user)):
-        """Return active staff users (merged with employees) and active posts for dropdowns."""
+        """Return active staff users (merged with employees), active posts, and active branches."""
         posts = await db.posts.find({"status": {"$ne": "inactive"}}, {"_id": 0}).sort("title", 1).to_list(200)
+        branches = await db.branches.find({"status": {"$ne": "inactive"}}, {"_id": 0}).sort("name", 1).to_list(200)
         post_map = {}
         for p in posts:
             if p.get("id"): post_map[p["id"]] = p.get("title")
             if p.get("post_id"): post_map[p["post_id"]] = p.get("title")
+        branch_map = {}
+        for b in branches:
+            if b.get("id"): branch_map[b["id"]] = b.get("name")
+            if b.get("branch_id"): branch_map[b["branch_id"]] = b.get("name")
 
         users = await db.users.find(
             {"status": {"$ne": "inactive"}, "role": {"$nin": ["customer", "contractor"]}},
-            {"_id": 0, "user_id": 1, "id": 1, "name": 1, "email": 1, "role": 1, "post_id": 1, "post_title": 1, "employee_id": 1, "branch_name": 1}
+            {"_id": 0, "user_id": 1, "id": 1, "name": 1, "email": 1, "role": 1, "post_id": 1, "post_title": 1, "employee_id": 1, "branch_id": 1, "branch_name": 1}
         ).sort("name", 1).to_list(500)
 
-        emps = await db.employees.find({}, {"_id": 0, "id": 1, "name": 1, "designation": 1, "email": 1, "employee_code": 1}).sort("name", 1).to_list(500)
+        emps = await db.employees.find({}, {"_id": 0, "id": 1, "name": 1, "designation": 1, "email": 1, "employee_code": 1, "posting_branch": 1}).sort("name", 1).to_list(500)
         emp_by_id = {e.get("id"): e for e in emps if e.get("id")}
         emp_by_email = {(e.get("email") or "").lower(): e for e in emps if e.get("email")}
 
@@ -177,6 +195,7 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
             if emp and emp.get("id"):
                 seen_eids.add(emp["id"])
             post_title = u.get("post_title") or post_map.get(u.get("post_id") or "") or (emp.get("designation") if emp else "") or (u.get("role") or "").replace("_", " ").title()
+            b_name = u.get("branch_name") or branch_map.get(u.get("branch_id") or "") or (emp.get("posting_branch") if emp else "") or ""
             staff.append({
                 "user_id": uid,
                 "employee_id": eid or (emp.get("id") if emp else None),
@@ -185,7 +204,8 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
                 "role": u.get("role") or "employee",
                 "post": post_title,
                 "post_id": u.get("post_id"),
-                "branch_name": u.get("branch_name") or "",
+                "branch_id": u.get("branch_id"),
+                "branch_name": b_name,
             })
 
         for e in emps:
@@ -200,10 +220,11 @@ def make_service_router(db, get_current_user, require_admin, log_audit):
                 "role": "employee",
                 "post": e.get("designation") or "Staff",
                 "post_id": None,
-                "branch_name": "",
+                "branch_id": None,
+                "branch_name": e.get("posting_branch") or "",
             })
 
-        return {"staff": staff, "posts": posts}
+        return {"staff": staff, "posts": posts, "branches": branches}
 
     @router.get("/{sid}", response_model=Service)
     async def get_service(sid: str, current: any = Depends(get_current_user)):
