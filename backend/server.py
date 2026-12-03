@@ -1,6 +1,7 @@
 import os
 import re
 import uuid
+import asyncio
 import logging
 import secrets
 from datetime import datetime, timezone, timedelta
@@ -7977,12 +7978,12 @@ async def activity_tracking_middleware(request: Request, call_next):
                     "time_ist": ist_dt.strftime("%I:%M:%S %p"),
                     "created_at": now_dt,
                 })
-            except Exception:
-                pass
+            except Exception as _bg_err:
+                logger.warning(f"User activity bg log error: {_bg_err}")
 
         asyncio.create_task(_log_bg())
-    except Exception:
-        pass
+    except Exception as _mw_err:
+        logger.warning(f"User activity middleware error: {_mw_err}")
     return response
 
 
