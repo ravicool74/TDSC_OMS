@@ -7,8 +7,10 @@ logger = logging.getLogger(__name__)
 from datetime import datetime, timezone
 from typing import List, Optional, Any, Dict
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Header, Response
+from fastapi.responses import RedirectResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
-from bson.binary import Binary
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -22,6 +24,13 @@ class UserDocument(BaseModel):
     size: int
     content_type: str
     file_path: str
+    storage_key: Optional[str] = None
+    storage_bucket: Optional[str] = None
+    storage_provider: Optional[str] = None
+    original_filename: Optional[str] = None
+    mime_type: Optional[str] = None
+    file_size: Optional[int] = None
+    checksum_sha256: Optional[str] = None
     uploaded_at: datetime = Field(default_factory=now_utc)
     remarks: Optional[str] = None
 
@@ -118,7 +127,7 @@ class BulkUserActionInput(BaseModel):
     post_id: Optional[str] = None
     role_id: Optional[str] = None
 
-def make_user_router(db, get_current_user, require_admin, hash_password, put_object, get_object, log_audit):
+def make_user_router(db, get_current_user, require_admin, hash_password, put_object, get_object, log_audit, storage_service=None, sync_db_getter=None):
     router = APIRouter(prefix="/manage-users", tags=["manage-users"])
 
     async def get_next_user_id() -> str:
@@ -607,45 +616,42 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
             raise HTTPException(status_code=404, detail="User not found")
 
         content = await file.read()
-        if len(content) > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=400, detail="File size exceeds maximum allowed 10 MB")
-
-        # Save to local storage or cloud
+        safe_name, _ = validate_upload_bytes(file.filename, content, MAX_UPLOAD_SIZE)
         doc_id = f"udoc_{uuid.uuid4().hex[:10]}"
-        storage_dir = os.path.join("uploads", "user_docs", uid)
-        os.makedirs(storage_dir, exist_ok=True)
-        file_path = os.path.join(storage_dir, f"{doc_id}_{file.filename}")
-        with open(file_path, "wb") as f:
-            f.write(content)
+        ct = guess_content_type(safe_name, file.content_type)
 
-        # Persist permanently in MongoDB app_storage
-        try:
-            await db.app_storage.update_one(
-                {"path": file_path},
-                {"$set": {
-                    "path": file_path,
-                    "doc_id": doc_id,
-                    "uid": uid,
-                    "data": Binary(content),
-                    "content_type": file.content_type or "application/octet-stream",
-                    "size": len(content),
-                    "filename": file.filename,
-                    "updated_at": now_utc().isoformat(),
-                }},
-                upsert=True
+        if storage_service is not None:
+            storage_key = storage_service.build_key("user_docs", uid, safe_name, item_id=doc_id)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                storage_key,
+                content,
+                ct,
+                "user",
+                uid,
+                file.filename or safe_name,
+                getattr(current, "user_id", None),
+                "sensitive_kyc",
             )
-        except Exception:
-            pass
+            file_path = meta["storage_key"]
+        else:
+            storage_dir = os.path.join("uploads", "user_docs", uid)
+            os.makedirs(storage_dir, exist_ok=True)
+            file_path = os.path.join(storage_dir, f"{doc_id}_{safe_name}")
+            with open(file_path, "wb") as f:
+                f.write(content)
+            meta = {}
 
         doc_entry = {
             "id": doc_id,
-            "name": file.filename,
+            "name": file.filename or safe_name,
             "doc_type": doc_type,
             "size": len(content),
-            "content_type": file.content_type or "application/octet-stream",
+            "content_type": ct,
             "file_path": file_path,
             "uploaded_at": now_utc(),
             "remarks": remarks,
+            **meta,
         }
 
         await db.users.update_one({"user_id": uid}, {"$push": {"documents": doc_entry}})
@@ -664,12 +670,15 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        # Remove local file if exists
-        try:
-            if os.path.exists(target.get("file_path", "")):
-                os.remove(target["file_path"])
-        except Exception:
-            pass
+        target_key = target.get("storage_key") or target.get("file_path")
+        if storage_service is not None and target_key:
+            await run_in_threadpool(storage_service.delete_object, target_key)
+        else:
+            try:
+                if os.path.exists(target.get("file_path", "")):
+                    os.remove(target["file_path"])
+            except Exception:
+                pass
 
         await db.users.update_one({"user_id": uid}, {"$pull": {"documents": {"id": doc_id}}})
         updated = await db.users.find_one({"user_id": uid}, {"_id": 0, "password_hash": 0})
@@ -681,6 +690,9 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
         uid: str,
         doc_id: str,
         token: Optional[str] = None,
+        download: bool = Query(False),
+        disposition: Optional[str] = Query(None),
+        format: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None)
     ):
         if not authorization and token:
@@ -692,6 +704,12 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
         if not session:
             raise HTTPException(status_code=401, detail="Invalid session")
 
+        actor_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
+        if not actor_doc:
+            raise HTTPException(status_code=401, detail="Invalid user session")
+        if actor_doc.get("role") not in ("admin", "super_admin", "manager") and actor_doc.get("user_id") != uid:
+            raise HTTPException(status_code=403, detail="Unauthorized access to user sensitive documents")
+
         user = await db.users.find_one({"user_id": uid})
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
@@ -701,38 +719,67 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        file_path = target.get("file_path", "")
-        filename = target.get("name", "document")
-        ct = target.get("content_type") or "application/octet-stream"
+        storage_key = target.get("storage_key") or target.get("file_path", "")
+        filename = sanitize_filename(target.get("original_filename") or target.get("name", "document"))
+        ct = target.get("mime_type") or target.get("content_type") or guess_content_type(filename)
+        disp = "attachment" if (download or disposition == "attachment") else "inline"
 
-        if os.path.exists(file_path) and os.path.isfile(file_path):
-            with open(file_path, "rb") as f:
-                data = f.read()
+        await log_audit(db, actor_doc, "users", "download_document", uid, None, {"doc_id": doc_id, "filename": filename})
+
+        if storage_service is not None and storage_service.is_s3_enabled and storage_key:
+            for cand_key in (storage_key, storage_service.legacy_path_to_key(storage_key)):
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    cand_key,
+                    filename,
+                    ct,
+                    disp,
+                    True,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": filename, "content_type": ct}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "no-store, private"})
+
+        if storage_service is not None:
+            sync_db = sync_db_getter() if sync_db_getter else None
+            try:
+                data, ct = await run_in_threadpool(
+                    storage_service.get_bytes_with_fallback,
+                    storage_key,
+                    sync_db,
+                    doc_id,
+                    target.get("name", filename),
+                )
+            except HTTPException:
+                rec = await db.app_storage.find_one({
+                    "$or": [
+                        {"path": storage_key},
+                        {"doc_id": doc_id},
+                        {"filename": target.get("name", filename)},
+                    ]
+                })
+                if rec and rec.get("data"):
+                    data = bytes(rec["data"])
+                    ct = rec.get("content_type") or ct
+                else:
+                    raise
         else:
-            rec = await db.app_storage.find_one({
-                "$or": [
-                    {"path": file_path},
-                    {"doc_id": doc_id},
-                    {"filename": filename}
-                ]
-            })
-            if rec and rec.get("data"):
-                data = bytes(rec["data"])
-                try:
-                    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(data)
-                except Exception:
-                    pass
-            else:
-                raise HTTPException(status_code=404, detail="File content not found on server disk or database")
+            raise HTTPException(status_code=404, detail="Storage service unavailable")
+
+        if format == "json":
+            return {"url": f"/api/manage-users/{uid}/documents/{doc_id}/download?token={tok}&disposition={disp}", "expires_in": 90, "filename": filename, "content_type": ct, "legacy_fallback": True}
 
         return Response(
             content=data,
             media_type=ct,
             headers={
-                "Content-Disposition": f'inline; filename="{filename}"',
+                "Content-Disposition": f'{disp}; filename="{filename}"',
                 "Content-Length": str(len(data)),
+                "Cache-Control": "no-store, private",
                 "Access-Control-Allow-Origin": "*",
             }
         )

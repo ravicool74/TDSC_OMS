@@ -2,9 +2,12 @@ import os
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Header
+from fastapi.responses import FileResponse, Response, RedirectResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from pathlib import Path
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -73,7 +76,7 @@ class CreateBillInput(BaseModel):
     due_date: Optional[str] = None
     tax_rate: Optional[float] = 18.0
 
-def make_tender_calling_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit):
+def make_tender_calling_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit, storage_service=None, sync_db_getter=None):
     router = APIRouter(prefix="/tender-mgmt/calls", tags=["Tender Calling & Follow-up"])
 
     # Seed initial demo calling lines if collection empty
@@ -357,19 +360,43 @@ def make_tender_calling_router(db, get_current_user, require_admin, require_admi
         if not existing:
             raise HTTPException(status_code=404, detail="Calling line not found")
 
-        filename = f"{cid}_{uuid.uuid4().hex[:6]}_{file.filename}"
-        dest_path = RECORDINGS_DIR / filename
         content = await file.read()
-        with open(dest_path, "wb") as f:
-            f.write(content)
+        safe_name, _ = validate_upload_bytes(
+            file.filename or "recording.mp3",
+            content,
+            25 * 1024 * 1024,
+            [".mp3", ".wav", ".m4a", ".aac", ".ogg", ".webm"],
+        )
+        ct = guess_content_type(safe_name, file.content_type or "audio/mpeg")
+
+        if storage_service is not None:
+            skey = storage_service.build_key("call_recordings", cid, safe_name)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                skey,
+                content,
+                ct,
+                "tender_call",
+                cid,
+                file.filename or safe_name,
+                current.user_id,
+            )
+            saved_name = meta["storage_key"]
+        else:
+            saved_name = f"{cid}_{uuid.uuid4().hex[:6]}_{safe_name}"
+            dest_path = RECORDINGS_DIR / saved_name
+            with open(dest_path, "wb") as f:
+                f.write(content)
+            meta = {}
 
         file_url = f"/api/tender-mgmt/calls/{cid}/recording-file"
         updates = {
             "recording_file_url": file_url,
-            "recording_file_name": file.filename,
+            "recording_file_name": file.filename or safe_name,
             "recording_file_size": len(content),
-            "recording_saved_name": filename,
+            "recording_saved_name": saved_name,
             "updated_at": now_utc().isoformat(),
+            **meta,
         }
         await db.tender_calls.update_one({"id": cid}, {"$set": updates})
         updated = await db.tender_calls.find_one({"id": cid}, {"_id": 0})
@@ -377,17 +404,54 @@ def make_tender_calling_router(db, get_current_user, require_admin, require_admi
 
     # 6. GET /tender-mgmt/calls/{cid}/recording-file - Download / Play recording
     @router.get("/{cid}/recording-file")
-    async def get_call_recording(cid: str):
-        from fastapi.responses import FileResponse
+    async def get_call_recording(
+        cid: str,
+        token: Optional[str] = None,
+        format: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+    ):
+        if not authorization and token:
+            authorization = f"Bearer {token}"
+        if authorization and authorization.startswith("Bearer "):
+            tok = authorization.split(" ", 1)[1].strip()
+            session = await db.user_sessions.find_one({"session_token": tok}, {"_id": 0})
+            if not session:
+                raise HTTPException(status_code=401, detail="Invalid session")
+
         existing = await db.tender_calls.find_one({"id": cid}, {"_id": 0})
-        if not existing or not existing.get("recording_saved_name"):
+        if not existing or not (existing.get("storage_key") or existing.get("recording_saved_name")):
             raise HTTPException(status_code=404, detail="Recording not found")
+
+        fname = sanitize_filename(existing.get("recording_file_name", "recording.mp3"))
+        skey = existing.get("storage_key") or existing.get("recording_saved_name")
+        ct = existing.get("mime_type") or guess_content_type(fname, "audio/mpeg")
+
+        if storage_service is not None and existing.get("storage_key"):
+            if storage_service.is_s3_enabled:
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    skey,
+                    fname,
+                    ct,
+                    "inline",
+                    False,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": fname, "content_type": ct}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "private, max-age=60"})
+            sync_db = sync_db_getter() if sync_db_getter else None
+            data, ct_loaded = await run_in_threadpool(storage_service.get_bytes_with_fallback, skey, sync_db, cid, fname)
+            return Response(content=data, media_type=ct_loaded, headers={"Content-Disposition": f'inline; filename="{fname}"'})
 
         saved = existing.get("recording_saved_name")
         fp = RECORDINGS_DIR / saved
         if not fp.exists():
             raise HTTPException(status_code=404, detail="File missing on disk")
-        return FileResponse(path=fp, filename=existing.get("recording_file_name", "recording.mp3"))
+        return FileResponse(path=fp, filename=fname)
 
     # 7. DELETE /tender-mgmt/calls/{cid}/recording - Remove recording
     @router.delete("/{cid}/recording")
@@ -399,7 +463,9 @@ def make_tender_calling_router(db, get_current_user, require_admin, require_admi
         if not existing:
             raise HTTPException(status_code=404, detail="Calling line not found")
 
-        if existing.get("recording_saved_name"):
+        if storage_service is not None and existing.get("storage_key"):
+            await run_in_threadpool(storage_service.delete_object, existing["storage_key"])
+        elif existing.get("recording_saved_name"):
             fp = RECORDINGS_DIR / existing.get("recording_saved_name")
             if fp.exists():
                 fp.unlink()
@@ -410,6 +476,7 @@ def make_tender_calling_router(db, get_current_user, require_admin, require_admi
                 "recording_file_url": None,
                 "recording_file_name": None,
                 "recording_saved_name": None,
+                "storage_key": None,
                 "recording_file_size": 0,
                 "updated_at": now_utc().isoformat()
             }}

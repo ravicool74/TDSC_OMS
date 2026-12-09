@@ -3,9 +3,11 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Header
+from fastapi.responses import Response, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -68,7 +70,7 @@ class DocPermissionsUpdate(BaseModel):
 
 # ============ Router Factory ============
 
-def make_document_library_router(db, get_current_user, require_admin, require_admin_or_manager, put_object, log_audit):
+def make_document_library_router(db, get_current_user, require_admin, require_admin_or_manager, put_object, log_audit, storage_service=None, get_object_fn=None):
     router = APIRouter(prefix="/document-library", tags=["Document Library & Forms and Rules"])
 
     # Seed default sample folders if empty
@@ -641,6 +643,9 @@ def make_document_library_router(db, get_current_user, require_admin, require_ad
             raise HTTPException(status_code=404, detail="File row not found")
 
         del_sl_no = existing.get("sl_no", 1)
+        old_key = existing.get("storage_key") or existing.get("file_path")
+        if storage_service is not None and old_key:
+            await run_in_threadpool(storage_service.delete_object, old_key)
         res = await db.doc_files.delete_one({"id": file_id})
 
         # Re-compact subsequent serial numbers
@@ -665,25 +670,41 @@ def make_document_library_router(db, get_current_user, require_admin, require_ad
             raise HTTPException(status_code=404, detail="File row not found")
 
         data = await file.read()
-        if not data:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
-        if len(data) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="File size exceeds 50 MB limit")
+        safe_name, ext = validate_upload_bytes(file.filename, data, 50 * 1024 * 1024)
+        filename = file.filename or safe_name
+        ct = guess_content_type(safe_name, file.content_type)
 
-        filename = file.filename or "document.bin"
-        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
-        stored_path = f"documents/{fid}/{uuid.uuid4().hex[:8]}_{filename}"
-        ct = file.content_type or "application/octet-stream"
-
-        await run_in_threadpool(put_object, stored_path, data, ct)
+        if storage_service is not None:
+            stored_path = storage_service.build_key("documents", fid, safe_name, item_id=file_id)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                stored_path,
+                data,
+                ct,
+                "doc_folder",
+                fid,
+                filename,
+                current.user_id,
+            )
+            old_key = existing.get("storage_key") or existing.get("file_path")
+            if old_key and old_key != meta["storage_key"]:
+                await run_in_threadpool(storage_service.delete_object, old_key)
+        else:
+            stored_path = f"documents/{fid}/{uuid.uuid4().hex[:8]}_{safe_name}"
+            meta = await run_in_threadpool(put_object, stored_path, data, ct)
 
         updates = {
             "file_name": filename,
-            "file_path": stored_path,
+            "file_path": meta.get("storage_key") or stored_path,
             "file_size": len(data),
             "content_type": ct,
-            "file_type": ext,
+            "file_type": ext.lstrip("."),
             "updated_at": now_utc(),
+            **{k: v for k, v in meta.items() if k in (
+                "storage_provider", "storage_bucket", "storage_key",
+                "original_filename", "mime_type", "file_size", "checksum_sha256",
+                "owner_type", "owner_id", "sensitivity", "uploaded_by", "uploaded_at"
+            )},
         }
 
         await db.doc_files.update_one({"id": file_id}, {"$set": updates})
@@ -691,6 +712,71 @@ def make_document_library_router(db, get_current_user, require_admin, require_ad
         clean_doc(updated)
         await log_audit(db, current, "doc_files", "upload", file_id, existing, updated)
         return updated
+
+    # 9b. Authenticated Download / Preview Endpoint with Signed URL Support
+    @router.get("/folders/{fid}/files/{file_id}/download")
+    async def download_doc_library_file(
+        fid: str,
+        file_id: str,
+        token: Optional[str] = None,
+        download: bool = Query(False),
+        disposition: Optional[str] = Query(None),
+        format: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+    ):
+        if not authorization and token:
+            authorization = f"Bearer {token}"
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing token")
+        tok = authorization.split(" ", 1)[1].strip()
+        session = await db.user_sessions.find_one({"session_token": tok}, {"_id": 0})
+        if not session:
+            raise HTTPException(status_code=401, detail="Invalid session")
+        user_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
+        if not user_doc:
+            raise HTTPException(status_code=401, detail="User not found")
+
+        doc_row = await db.doc_files.find_one({"id": file_id, "folder_id": fid}, {"_id": 0})
+        if not doc_row:
+            raise HTTPException(status_code=404, detail="File not found")
+
+        if user_doc.get("role") != "admin" and doc_row.get("access_type") == "restricted":
+            allowed = doc_row.get("allowed_user_ids", []) or []
+            u_email = (user_doc.get("email") or "").lower()
+            if user_doc.get("user_id") not in allowed and u_email not in allowed:
+                raise HTTPException(status_code=403, detail="Unauthorized access to restricted document")
+
+        storage_key = doc_row.get("storage_key") or doc_row.get("file_path") or ""
+        if not storage_key:
+            raise HTTPException(status_code=404, detail="No attachment uploaded for this row")
+        filename = sanitize_filename(doc_row.get("original_filename") or doc_row.get("file_name", "document"))
+        ct = doc_row.get("mime_type") or doc_row.get("content_type") or guess_content_type(filename)
+        disp = "attachment" if (download or disposition == "attachment") else "inline"
+
+        if storage_service is not None and storage_service.is_s3_enabled:
+            for cand_key in (storage_key, storage_service.legacy_path_to_key(storage_key)):
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    cand_key,
+                    filename,
+                    ct,
+                    disp,
+                    False,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": filename, "content_type": ct, "storage_key": cand_key}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "private, max-age=60"})
+
+        if get_object_fn is not None:
+            data, ct_loaded = await run_in_threadpool(get_object_fn, storage_key)
+            if format == "json":
+                return {"url": f"/api/document-library/folders/{fid}/files/{file_id}/download?token={tok}&disposition={disp}", "expires_in": 300, "filename": filename, "content_type": ct_loaded, "legacy_fallback": True}
+            return Response(content=data, media_type=ct_loaded, headers={"Content-Disposition": f'{disp}; filename="{filename}"', "Access-Control-Allow-Origin": "*"})
+        raise HTTPException(status_code=404, detail="File not found")
 
     # 10. Batch Upload Multiple Files directly into Folder
     @router.post("/folders/{fid}/batch-upload")
@@ -717,17 +803,31 @@ def make_document_library_router(db, get_current_user, require_admin, require_ad
             data = await file.read()
             if not data:
                 continue
-            if len(data) > 50 * 1024 * 1024:
+            try:
+                safe_name, ext = validate_upload_bytes(file.filename, data, 50 * 1024 * 1024)
+            except HTTPException:
                 continue
 
-            filename = file.filename or "document.bin"
-            ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
-            stored_path = f"documents/{fid}/{uuid.uuid4().hex[:8]}_{filename}"
-            ct = file.content_type or "application/octet-stream"
-
-            await run_in_threadpool(put_object, stored_path, data, ct)
-
+            filename = file.filename or safe_name
             file_id = f"dfl_{uuid.uuid4().hex[:10]}"
+            ct = guess_content_type(safe_name, file.content_type)
+
+            if storage_service is not None:
+                stored_path = storage_service.build_key("documents", fid, safe_name, item_id=file_id)
+                meta = await run_in_threadpool(
+                    storage_service.put_bytes,
+                    stored_path,
+                    data,
+                    ct,
+                    "doc_folder",
+                    fid,
+                    filename,
+                    current.user_id,
+                )
+            else:
+                stored_path = f"documents/{fid}/{uuid.uuid4().hex[:8]}_{safe_name}"
+                meta = await run_in_threadpool(put_object, stored_path, data, ct)
+
             base_sl += 1
 
             raw_name = filename.rsplit(".", 1)[0] if "." in filename else filename
@@ -742,15 +842,20 @@ def make_document_library_router(db, get_current_user, require_admin, require_ad
                 "sl_no": base_sl,
                 "file_description": desc,
                 "file_name": filename,
-                "file_path": stored_path,
+                "file_path": meta.get("storage_key") or stored_path,
                 "file_size": len(data),
                 "content_type": ct,
-                "file_type": ext,
+                "file_type": ext.lstrip("."),
                 "access_type": fld.get("access_type", "all"),
                 "allowed_user_ids": fld.get("allowed_user_ids", []),
                 "created_by": current.user_id,
                 "created_at": now,
                 "updated_at": now,
+                **{k: v for k, v in meta.items() if k in (
+                    "storage_provider", "storage_bucket", "storage_key",
+                    "original_filename", "mime_type", "file_size", "checksum_sha256",
+                    "owner_type", "owner_id", "sensitivity", "uploaded_by", "uploaded_at"
+                )},
             }
             await db.doc_files.insert_one(doc)
             clean_doc(doc)

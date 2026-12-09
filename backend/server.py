@@ -14,8 +14,15 @@ import httpx
 import requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, APIRouter, Depends, HTTPException, Header, UploadFile, File, Form, Query, Request, Body
-from fastapi.responses import Response, FileResponse
+from fastapi.responses import Response, FileResponse, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
+from storage_service import (
+    ObjectStorageService,
+    validate_upload_bytes,
+    is_sensitive_key_or_path,
+    guess_content_type,
+    sanitize_filename,
+)
 from invoice_pdf import build_invoice_pdf
 from customer_pdf import build_customer_pdf, generate_contractors_directory_pdf
 from payment_in_pdf import build_payment_in_pdf
@@ -68,34 +75,15 @@ raw_db_name = os.environ.get('DB_NAME', 'triveni_fms')
 db_name = re.sub(r'[\x00-\x20\x7f-\x9f]', '', raw_db_name)
 db = client[db_name]
 
-# ============ Object Storage ============
-STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip().rstrip("/")
-if not STORAGE_BASE:
-    logger_boot = logging.getLogger(__name__)
-    logger_boot.warning("INTEGRATION_PROXY_URL not configured — object storage will fail until set")
-STORAGE_URL = (STORAGE_BASE + "/objstore/api/v1/storage") if STORAGE_BASE else ""
-EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+# ============ Object Storage (S3-Compatible Private Cloud + Read-Only Legacy Fallback) ============
 APP_NAME = "triveni-business-manager"
-_storage_key: Optional[str] = None
-
-
-def init_storage():
-    global _storage_key
-    if not STORAGE_URL:
-        return None
-    if _storage_key:
-        return _storage_key
-    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
-    resp.raise_for_status()
-    _storage_key = resp.json()["storage_key"]
-    return _storage_key
-
-
 LOCAL_STORAGE_DIR = ROOT_DIR / "uploads"
 LOCAL_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+storage_service = ObjectStorageService(LOCAL_STORAGE_DIR, ROOT_DIR)
 
 sync_mongo_client = None
 sync_db = None
+
 
 def get_sync_db():
     global sync_mongo_client, sync_db
@@ -105,111 +93,41 @@ def get_sync_db():
     return sync_db
 
 
-def put_object(path: str, data: bytes, content_type: str) -> dict:
-    if not STORAGE_URL:
-        target_path = (LOCAL_STORAGE_DIR / path).resolve()
-        if not str(target_path).startswith(str(LOCAL_STORAGE_DIR.resolve())):
-            raise HTTPException(status_code=400, detail="Invalid storage path")
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(target_path, "wb") as f:
-            f.write(data)
-        # Also persist permanently into MongoDB app_storage so files survive Render redeploys
-        try:
-            sdb = get_sync_db()
-            fname = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-            sdb.app_storage.update_one(
-                {"path": path},
-                {"$set": {
-                    "path": path,
-                    "data": Binary(data),
-                    "content_type": content_type,
-                    "size": len(data),
-                    "filename": fname,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }},
-                upsert=True
-            )
-        except Exception as e:
-            logger.warning("Failed to backup file %s to app_storage: %s", path, e)
-        return {"path": path, "size": len(data), "content_type": content_type}
-    key = init_storage()
-    resp = requests.put(
-        f"{STORAGE_URL}/objects/{path}",
-        headers={"X-Storage-Key": key, "Content-Type": content_type},
+def put_object(
+    path: str,
+    data: bytes,
+    content_type: str,
+    owner_type: str = "system",
+    owner_id: str = "",
+    original_filename: Optional[str] = None,
+    uploaded_by: Optional[str] = None,
+) -> dict:
+    """Upload bytes to S3-compatible private bucket (or local dev fallback). Never writes blobs to app_storage."""
+    meta = storage_service.put_bytes(
+        storage_key=path,
         data=data,
-        timeout=120,
+        content_type=content_type,
+        owner_type=owner_type,
+        owner_id=owner_id,
+        original_filename=original_filename,
+        uploaded_by=uploaded_by,
     )
-    resp.raise_for_status()
-    return resp.json()
+    return {
+        "path": meta["storage_key"],
+        "size": meta["file_size"],
+        "content_type": meta["mime_type"],
+        **meta,
+    }
 
 
 def get_object(path: str):
-    if not STORAGE_URL:
-        clean_path = path.replace("\\", "/")
-        if clean_path.startswith("uploads/"):
-            clean_path = clean_path[len("uploads/"):]
-        target_path = (LOCAL_STORAGE_DIR / clean_path).resolve()
-        if target_path.exists() and target_path.is_file():
-            with open(target_path, "rb") as f:
-                content = f.read()
-            import mimetypes
-            guess_ct = mimetypes.guess_type(target_path.name)[0] or "application/octet-stream"
-            return content, guess_ct
+    """Fetch object bytes from S3 first, then local disk, then read-only app_storage legacy fallback."""
+    return storage_service.get_bytes_with_fallback(path, sync_db=get_sync_db())
 
-        target_path_raw = (LOCAL_STORAGE_DIR / path).resolve()
-        if target_path_raw.exists() and target_path_raw.is_file():
-            with open(target_path_raw, "rb") as f:
-                content = f.read()
-            import mimetypes
-            guess_ct = mimetypes.guess_type(target_path_raw.name)[0] or "application/octet-stream"
-            return content, guess_ct
 
-        alt = (ROOT_DIR / path).resolve()
-        if alt.exists() and alt.is_file():
-            with open(alt, "rb") as f:
-                content = f.read()
-            import mimetypes
-            guess_ct = mimetypes.guess_type(alt.name)[0] or "application/octet-stream"
-            return content, guess_ct
-
-        # Fallback to MongoDB app_storage (survives Render restarts & redeploys)
-        try:
-            sdb = get_sync_db()
-            fname = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-            doc = sdb.app_storage.find_one({
-                "$or": [
-                    {"path": path},
-                    {"path": clean_path},
-                    {"path": f"triveni-business-manager/{path}"},
-                    {"path": f"triveni-business-manager/{clean_path}"},
-                    {"filename": fname},
-                    {"path": {"$regex": re.escape(fname) + "$"}}
-                ]
-            })
-            if doc and doc.get("data"):
-                raw_bytes = bytes(doc["data"])
-                ct = doc.get("content_type") or "application/octet-stream"
-                # Restore to disk cache
-                try:
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(target_path, "wb") as f:
-                        f.write(raw_bytes)
-                except Exception:
-                    pass
-                return raw_bytes, ct
-        except Exception as e:
-            logger.warning("Error fetching %s from app_storage: %s", path, e)
-
-        raise HTTPException(status_code=404, detail="File not found")
-    global _storage_key
-    key = init_storage()
-    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
-    if resp.status_code == 503:
-        _storage_key = None
-        key = init_storage()
-        resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
-    resp.raise_for_status()
-    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+def delete_object(path: Optional[str]) -> bool:
+    """Delete object from S3 and local disk cache without modifying legacy app_storage records."""
+    return storage_service.delete_object(path)
 
 
 # ============ App ============
@@ -2056,20 +1974,25 @@ async def upload_customer_file(cid: str, file: UploadFile = File(...), current: 
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found")
     data = await file.read()
-    if len(data) > MAX_CUSTOMER_FILE_BYTES:
-        raise HTTPException(status_code=400, detail=f"File exceeds 10 MB limit ({len(data) // 1024} KB)")
-    ext = (file.filename or "file").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "bin"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    content_type = file.content_type or "application/octet-stream"
-    await run_in_threadpool(put_object, path, data, content_type)
+    safe_name, _ = validate_upload_bytes(file.filename, data, MAX_CUSTOMER_FILE_BYTES)
+    key = storage_service.build_key("customer_attachments", cid, safe_name)
+    content_type = guess_content_type(safe_name, file.content_type)
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        content_type,
+        "customer",
+        cid,
+        file.filename or safe_name,
+        current.user_id,
+    )
     attachment = {
-        "path": path,
-        "name": file.filename or f"file.{ext}",
-        "size": len(data),
-        "content_type": content_type,
-        "uploaded_at": now_utc().isoformat(),
-        "uploaded_by": current.user_id,
+        "path": meta["storage_key"],
+        "name": file.filename or safe_name,
+        "size": meta["file_size"],
+        "content_type": meta["mime_type"],
+        **meta,
     }
     await db.customers.update_one({"id": cid}, {"$push": {"attachments": attachment}})
     updated = await db.customers.find_one({"id": cid}, {"_id": 0})
@@ -2081,6 +2004,7 @@ async def delete_customer_attachment(cid: str, path: str, current: User = Depend
     cust = await db.customers.find_one({"id": cid}, {"_id": 0})
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found")
+    await run_in_threadpool(delete_object, path)
     await db.customers.update_one({"id": cid}, {"$pull": {"attachments": {"path": path}}})
     updated = await db.customers.find_one({"id": cid}, {"_id": 0})
     return Customer(**updated)
@@ -2219,14 +2143,20 @@ async def upload_employee_photo(eid: str, file: UploadFile = File(...), current:
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Photo exceeds 10 MB limit")
-    ext = (file.filename or "img").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "jpg"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    content_type = file.content_type or "image/jpeg"
-    await run_in_threadpool(put_object, path, data, content_type)
-    await db.employees.update_one({"id": eid}, {"$set": {"photo_path": path}})
+    safe_name, _ = validate_upload_bytes(file.filename or "photo.jpg", data, 10 * 1024 * 1024, [".jpg", ".jpeg", ".png", ".webp"])
+    key = storage_service.build_key("employees", eid, safe_name)
+    content_type = guess_content_type(safe_name, file.content_type or "image/jpeg")
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        content_type,
+        "employee",
+        eid,
+        file.filename or safe_name,
+        current.user_id,
+    )
+    await db.employees.update_one({"id": eid}, {"$set": {"photo_path": meta["storage_key"], "photo_meta": meta}})
     updated = await db.employees.find_one({"id": eid}, {"_id": 0})
     return Employee(**updated)
 
@@ -2876,16 +2806,25 @@ async def upload_task_file(tid: str, file: UploadFile = File(...), current: User
     if not t:
         raise HTTPException(status_code=404, detail="Task not found")
     data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"File exceeds 10 MB limit ({len(data) // 1024} KB)")
-    ext = (file.filename or "file").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "bin"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    ct = file.content_type or "application/octet-stream"
-    await run_in_threadpool(put_object, path, data, ct)
+    safe_name, _ = validate_upload_bytes(file.filename, data, 10 * 1024 * 1024)
+    key = storage_service.build_key("tasks", tid, safe_name)
+    ct = guess_content_type(safe_name, file.content_type)
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        ct,
+        "task",
+        tid,
+        file.filename or safe_name,
+        current.user_id,
+    )
     attachment = {
-        "path": path, "name": file.filename or f"file.{ext}", "size": len(data),
-        "content_type": ct, "uploaded_at": now_utc().isoformat(), "uploaded_by": current.user_id,
+        "path": meta["storage_key"],
+        "name": file.filename or safe_name,
+        "size": meta["file_size"],
+        "content_type": meta["mime_type"],
+        **meta,
     }
     await db.tasks.update_one({"id": tid}, {"$push": {"attachments": attachment}})
     d = await db.tasks.find_one({"id": tid}, {"_id": 0})
@@ -2897,6 +2836,7 @@ async def delete_task_attachment(tid: str, path: str, current: User = Depends(ge
     t = await db.tasks.find_one({"id": tid}, {"_id": 0})
     if not t:
         raise HTTPException(status_code=404, detail="Task not found")
+    await run_in_threadpool(delete_object, path)
     await db.tasks.update_one({"id": tid}, {"$pull": {"attachments": {"path": path}}})
     d = await db.tasks.find_one({"id": tid}, {"_id": 0})
     return Task(**d)
@@ -6865,20 +6805,25 @@ async def _voucher_attach(kind: str, oid: str, file: UploadFile, current: User):
     if not doc:
         raise HTTPException(status_code=404, detail=f"{kind[:-1].title()} not found")
     data = await file.read()
-    if len(data) > VOUCHER_MAX_BYTES:
-        raise HTTPException(status_code=400, detail=f"File exceeds 10 MB limit ({len(data)//1024} KB)")
-    ext = (file.filename or "file").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "bin"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    ct = file.content_type or "application/octet-stream"
-    await run_in_threadpool(put_object, path, data, ct)
+    safe_name, _ = validate_upload_bytes(file.filename, data, VOUCHER_MAX_BYTES)
+    key = storage_service.build_key(f"vouchers/{kind}", oid, safe_name)
+    ct = guess_content_type(safe_name, file.content_type)
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        ct,
+        kind[:-1],
+        oid,
+        file.filename or safe_name,
+        current.user_id,
+    )
     attachment = {
-        "path": path,
-        "name": file.filename or f"file.{ext}",
-        "size": len(data),
-        "content_type": ct,
-        "uploaded_at": now_utc().isoformat(),
-        "uploaded_by": current.user_id,
+        "path": meta["storage_key"],
+        "name": file.filename or safe_name,
+        "size": meta["file_size"],
+        "content_type": meta["mime_type"],
+        **meta,
     }
     await coll.update_one({"id": oid}, {"$push": {"attachments": attachment}})
     updated = await coll.find_one({"id": oid}, {"_id": 0})
@@ -6892,6 +6837,7 @@ async def _voucher_detach(kind: str, oid: str, path: str):
     doc = await coll.find_one({"id": oid}, {"_id": 0})
     if not doc:
         raise HTTPException(status_code=404, detail=f"{kind[:-1].title()} not found")
+    await run_in_threadpool(delete_object, path)
     await coll.update_one({"id": oid}, {"$pull": {"attachments": {"path": path}}})
     return await coll.find_one({"id": oid}, {"_id": 0})
 
@@ -6911,27 +6857,63 @@ async def delete_invoice_attachment(iid: str, path: str, current: User = Depends
 @api_router.post("/invoices/upload-signature")
 async def upload_invoice_signature(file: UploadFile = File(...), current: User = Depends(get_current_user)):
     data = await file.read()
-    if len(data) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Signature file exceeds 5 MB limit")
-    ext = (file.filename or "signature.png").rsplit(".", 1)[-1].lower()
-    if ext not in ["png", "jpg", "jpeg", "webp"]:
-        ext = "png"
-    sig_id = f"sig_{uuid.uuid4().hex[:12]}.{ext}"
-    path = f"{APP_NAME}/uploads/signatures/{sig_id}"
-    ct = file.content_type or f"image/{ext}"
-    await run_in_threadpool(put_object, path, data, ct)
+    safe_name, ext = validate_upload_bytes(
+        file.filename or "signature.png",
+        data,
+        5 * 1024 * 1024,
+        [".png", ".jpg", ".jpeg", ".webp"],
+    )
+    sig_id = f"sig_{uuid.uuid4().hex[:12]}{ext}"
+    key = storage_service.build_key("signatures", "company", safe_name, item_id=sig_id.rsplit(".", 1)[0])
+    ct = guess_content_type(safe_name, file.content_type or f"image/{ext.lstrip('.')}")
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        ct,
+        "signature",
+        sig_id,
+        file.filename or sig_id,
+        current.user_id,
+    )
+    await db.app_settings.update_one(
+        {"_id": f"sig:{sig_id}"},
+        {"$set": {"_id": f"sig:{sig_id}", **meta}},
+        upsert=True,
+    )
     sig_url = f"/api/invoices/signatures/{sig_id}"
-    return {"signature_url": sig_url, "file_id": sig_id}
+    return {"signature_url": sig_url, "file_id": sig_id, "storage_key": meta["storage_key"]}
 
 
 @api_router.get("/invoices/signatures/{file_id}")
 async def get_invoice_signature(file_id: str):
-    path = f"{APP_NAME}/uploads/signatures/{file_id}"
-    try:
-        content, ct = await run_in_threadpool(get_object, path)
-        return Response(content=content, media_type=ct)
-    except Exception:
-        raise HTTPException(status_code=404, detail="Signature image not found")
+    sig_meta = await db.app_settings.find_one({"_id": f"sig:{file_id}"})
+    cand_keys = []
+    if sig_meta and sig_meta.get("storage_key"):
+        cand_keys.append(sig_meta["storage_key"])
+    cand_keys.append(f"{APP_NAME}/uploads/signatures/{file_id}")
+
+    for key in cand_keys:
+        if storage_service.is_s3_enabled:
+            signed = await run_in_threadpool(
+                storage_service.generate_presigned_get_url,
+                key,
+                file_id,
+                sig_meta.get("mime_type") if sig_meta else None,
+                "inline",
+                False,
+                None,
+                True,
+            )
+            if signed:
+                signed_url, _ = signed
+                return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "private, max-age=60"})
+        try:
+            content, ct = await run_in_threadpool(get_object, key)
+            return Response(content=content, media_type=ct)
+        except HTTPException:
+            continue
+    raise HTTPException(status_code=404, detail="Signature image not found")
 
 
 @api_router.get("/system/logo")
@@ -7196,18 +7178,27 @@ async def list_attendance(current: User = Depends(get_current_user)):
 
 
 # ============ Tenders ============
-async def _save_tender_file(current: User, file: UploadFile) -> dict:
+async def _save_tender_file(current: User, file: UploadFile, tender_id: str = "general") -> dict:
     data = await file.read()
-    if len(data) > 25 * 1024 * 1024:  # tenders can be a bit bigger, 25 MB cap
-        raise HTTPException(status_code=400, detail="File exceeds 25 MB limit")
-    ext = (file.filename or "file").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "bin"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    ct = file.content_type or "application/octet-stream"
-    await run_in_threadpool(put_object, path, data, ct)
+    safe_name, _ = validate_upload_bytes(file.filename, data, 25 * 1024 * 1024)
+    key = storage_service.build_key("tenders", tender_id, safe_name)
+    ct = guess_content_type(safe_name, file.content_type)
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        ct,
+        "tender",
+        tender_id,
+        file.filename or safe_name,
+        current.user_id,
+    )
     return {
-        "path": path, "name": file.filename or f"file.{ext}", "size": len(data),
-        "content_type": ct, "uploaded_at": now_utc().isoformat(), "uploaded_by": current.user_id,
+        "path": meta["storage_key"],
+        "name": file.filename or safe_name,
+        "size": meta["file_size"],
+        "content_type": meta["mime_type"],
+        **meta,
     }
 
 
@@ -7262,7 +7253,7 @@ async def delete_tender(tid: str, current: User = Depends(require_admin_or_manag
 async def upload_nit_copy(tid: str, file: UploadFile = File(...), current: User = Depends(get_current_user)):
     d = await db.tenders.find_one({"id": tid}, {"_id": 0})
     if not d: raise HTTPException(status_code=404, detail="Tender not found")
-    meta = await _save_tender_file(current, file)
+    meta = await _save_tender_file(current, file, tid)
     await db.tenders.update_one({"id": tid}, {"$set": {"nit_copy": meta}})
     d2 = await db.tenders.find_one({"id": tid}, {"_id": 0})
     return Tender(**d2)
@@ -7272,7 +7263,7 @@ async def upload_nit_copy(tid: str, file: UploadFile = File(...), current: User 
 async def upload_boq(tid: str, file: UploadFile = File(...), current: User = Depends(get_current_user)):
     d = await db.tenders.find_one({"id": tid}, {"_id": 0})
     if not d: raise HTTPException(status_code=404, detail="Tender not found")
-    meta = await _save_tender_file(current, file)
+    meta = await _save_tender_file(current, file, tid)
     await db.tenders.update_one({"id": tid}, {"$set": {"boq": meta}})
     d2 = await db.tenders.find_one({"id": tid}, {"_id": 0})
     return Tender(**d2)
@@ -7282,7 +7273,7 @@ async def upload_boq(tid: str, file: UploadFile = File(...), current: User = Dep
 async def upload_tender_document(tid: str, file: UploadFile = File(...), current: User = Depends(get_current_user)):
     d = await db.tenders.find_one({"id": tid}, {"_id": 0})
     if not d: raise HTTPException(status_code=404, detail="Tender not found")
-    meta = await _save_tender_file(current, file)
+    meta = await _save_tender_file(current, file, tid)
     await db.tenders.update_one({"id": tid}, {"$push": {"other_documents": meta}})
     d2 = await db.tenders.find_one({"id": tid}, {"_id": 0})
     return Tender(**d2)
@@ -7290,6 +7281,7 @@ async def upload_tender_document(tid: str, file: UploadFile = File(...), current
 
 @api_router.delete("/tenders/{tid}/documents", response_model=Tender)
 async def delete_tender_document(tid: str, path: str, current: User = Depends(get_current_user)):
+    await run_in_threadpool(delete_object, path)
     await db.tenders.update_one({"id": tid}, {"$pull": {"other_documents": {"path": path}}})
     d = await db.tenders.find_one({"id": tid}, {"_id": 0})
     return Tender(**d)
@@ -7301,15 +7293,22 @@ async def upload_tender_file(tid: str, file: UploadFile = File(...), current: Us
     d = await db.tenders.find_one({"id": tid}, {"_id": 0})
     if not d:
         raise HTTPException(status_code=404, detail="Tender not found")
-    meta = await _save_tender_file(current, file)
+    meta = await _save_tender_file(current, file, tid)
     await db.tenders.update_one({"id": tid}, {"$set": {"other_documents_legacy": meta, "file_path": meta["path"], "file_name": meta["name"]}, "$push": {"other_documents": meta}})
     d2 = await db.tenders.find_one({"id": tid}, {"_id": 0})
     return Tender(**d2)
 
 
 @api_router.get("/files/{full_path:path}")
-async def download_file(full_path: str, token: Optional[str] = None, authorization: Optional[str] = Header(None)):
-    # allow token via query for <img> tags on web
+async def download_file(
+    full_path: str,
+    token: Optional[str] = None,
+    download: bool = Query(False),
+    disposition: Optional[str] = Query(None),
+    format: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+):
+    # allow token via query for <img> / <a href> / mobile Linking tags
     if not authorization and token:
         authorization = f"Bearer {token}"
     if not authorization or not authorization.startswith("Bearer "):
@@ -7318,16 +7317,86 @@ async def download_file(full_path: str, token: Optional[str] = None, authorizati
     session = await db.user_sessions.find_one({"session_token": tok}, {"_id": 0})
     if not session:
         raise HTTPException(status_code=401, detail="Invalid session")
-    # ownership: verify path belongs to a tender the user can access (any authenticated user for now)
+
+    user_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
+    if not user_doc:
+        raise HTTPException(status_code=401, detail="Invalid user session")
+
+    role = user_doc.get("role", "employee")
+    uid = user_doc.get("user_id")
+    cust_id = user_doc.get("customer_id")
+    norm_path = full_path.replace("\\", "/").lstrip("/")
+    is_sensitive = is_sensitive_key_or_path(norm_path)
+
+    # Strict RBAC for sensitive Aadhaar / PAN / KYC / customer_docs / user_docs paths
+    if is_sensitive and role not in ("admin", "super_admin", "manager"):
+        owns_customer_doc = bool(cust_id and f"customer_docs/{cust_id}/" in norm_path)
+        owns_user_doc = bool(uid and f"user_docs/{uid}/" in norm_path)
+        if not (owns_customer_doc or owns_user_doc):
+            raise HTTPException(status_code=403, detail="Unauthorized access to sensitive document")
+
+    if is_sensitive:
+        await log_audit_entry(
+            db=db,
+            user=User(**user_doc),
+            module="files_sensitive",
+            action="access",
+            record_id=norm_path,
+            old_value=None,
+            new_value={"disposition": disposition or ("attachment" if download else "inline")},
+        )
+
+    disp = "attachment" if (download or disposition == "attachment") else "inline"
+    fname = sanitize_filename(norm_path.rsplit("/", 1)[-1])
+    ct_guess = guess_content_type(fname)
+
+    # Check S3 first via time-limited signed URL (90s for sensitive KYC, 300s standard)
+    if storage_service.is_s3_enabled:
+        for cand_key in (norm_path, storage_service.legacy_path_to_key(norm_path)):
+            signed = await run_in_threadpool(
+                storage_service.generate_presigned_get_url,
+                cand_key,
+                fname,
+                ct_guess,
+                disp,
+                is_sensitive,
+                None,
+                True,
+            )
+            if signed:
+                signed_url, ttl = signed
+                if format == "json":
+                    return {
+                        "url": signed_url,
+                        "expires_in": ttl,
+                        "filename": fname,
+                        "content_type": ct_guess,
+                        "storage_key": cand_key,
+                        "sensitive": is_sensitive,
+                    }
+                return RedirectResponse(
+                    url=signed_url,
+                    status_code=307,
+                    headers={"Cache-Control": "no-store, private"},
+                )
+
     data, ct = await run_in_threadpool(get_object, full_path)
-    fname = full_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if format == "json":
+        return {
+            "url": f"/api/files/{norm_path}?token={tok}&disposition={disp}",
+            "expires_in": 300,
+            "filename": fname,
+            "content_type": ct,
+            "legacy_fallback": True,
+        }
     return Response(
         content=data,
         media_type=ct,
         headers={
-            "Content-Disposition": f'inline; filename="{fname}"',
+            "Content-Disposition": f'{disp}; filename="{fname}"',
+            "Cache-Control": "no-store, private" if is_sensitive else "private, max-age=60",
             "Access-Control-Allow-Origin": "*",
-        }
+        },
     )
 
 
@@ -7525,11 +7594,21 @@ async def create_punch(
         limit = ist.replace(hour=sh, minute=sm, second=0, microsecond=0) + timedelta(minutes=grace)
         is_late = ist > limit
 
-    # Upload selfie photo to object storage
-    ext = (selfie.filename or "img").rsplit(".", 1)[-1].lower()
-    ext = ext if len(ext) <= 8 else "jpg"
-    path = f"{APP_NAME}/uploads/{current.user_id}/{uuid.uuid4().hex}.{ext}"
-    await run_in_threadpool(put_object, path, data, selfie.content_type or "image/jpeg")
+    # Upload selfie photo to cloud object storage
+    safe_name, _ = validate_upload_bytes(selfie.filename or "selfie.jpg", data, 10 * 1024 * 1024, [".jpg", ".jpeg", ".png", ".webp"])
+    key = storage_service.build_key("attendance", current.user_id, safe_name)
+    ct = guess_content_type(safe_name, selfie.content_type or "image/jpeg")
+    meta = await run_in_threadpool(
+        storage_service.put_bytes,
+        key,
+        data,
+        ct,
+        "attendance_punch",
+        current.user_id,
+        selfie.filename or safe_name,
+        current.user_id,
+    )
+    path = meta["storage_key"]
 
     emp_code = emp.get("employee_code") if emp else None
 
@@ -7783,8 +7862,14 @@ async def startup():
             logger.info("Seeded initial Admin: %s", admin_email)
 
         try:
-            await run_in_threadpool(init_storage)
-            logger.info("Storage initialized")
+            st = storage_service.status_summary()
+            logger.info(
+                "Object storage initialized: mode=%s provider=%s bucket=%s credentials_present=%s",
+                st["backend_mode"],
+                st["provider"],
+                st["bucket"],
+                st["credentials_present"],
+            )
         except Exception as e:
             logger.warning(f"Storage init failed at startup (non-fatal): {e}")
 
@@ -7831,16 +7916,25 @@ async def shutdown_db_client():
     client.close()
 
 
+@api_router.get("/system/storage-status")
+async def get_storage_status(current: User = Depends(require_admin)):
+    legacy_count = await db.app_storage.count_documents({})
+    return {
+        **storage_service.status_summary(),
+        "legacy_app_storage_count": legacy_count,
+    }
+
+
 # Mount all TDSC-OMS enterprise modular routers
 api_router.include_router(make_branch_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_post_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_role_router(db, get_current_user, require_admin, log_audit_entry))
-api_router.include_router(make_user_router(db, get_current_user, require_admin, hash_password, put_object, get_object, log_audit_entry))
+api_router.include_router(make_user_router(db, get_current_user, require_admin, hash_password, put_object, get_object, log_audit_entry, storage_service=storage_service, sync_db_getter=get_sync_db))
 api_router.include_router(make_service_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_audit_router(db, get_current_user, require_admin))
 api_router.include_router(make_user_activity_router(db, get_current_user))
 api_router.include_router(make_notification_router(db, get_current_user))
-api_router.include_router(make_customer_vault_router(db, get_current_user, require_admin_or_manager))
+api_router.include_router(make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=storage_service, sync_db_getter=get_sync_db))
 api_router.include_router(make_accounting_extra_router(db, get_current_user, require_admin, require_admin_or_manager))
 api_router.include_router(make_gps_router(db, get_current_user, require_admin_or_manager))
 api_router.include_router(make_task_workflow_router(db, get_current_user, require_admin, require_admin_or_manager))
@@ -7848,16 +7942,16 @@ api_router.include_router(make_system_operations_router(db, get_current_user, re
 api_router.include_router(make_leave_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry))
 api_router.include_router(make_payroll_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry))
 api_router.include_router(make_tender_management_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry))
-api_router.include_router(make_document_library_router(db, get_current_user, require_admin, require_admin_or_manager, put_object, log_audit_entry))
-api_router.include_router(make_tender_calling_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry))
+api_router.include_router(make_document_library_router(db, get_current_user, require_admin, require_admin_or_manager, put_object, log_audit_entry, storage_service=storage_service, get_object_fn=get_object))
+api_router.include_router(make_tender_calling_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, storage_service=storage_service, sync_db_getter=get_sync_db))
 api_router.include_router(make_accounting_reports_router(db, get_current_user, require_admin, require_admin_or_manager))
-api_router.include_router(make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, prefix="/accounting/cash-bank"))
-api_router.include_router(make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, prefix="/cash-bank"))
+api_router.include_router(make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, prefix="/accounting/cash-bank", storage_service=storage_service, sync_db_getter=get_sync_db))
+api_router.include_router(make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, prefix="/cash-bank", storage_service=storage_service, sync_db_getter=get_sync_db))
 api_router.include_router(make_task_chat_router(db, get_current_user, require_admin))
 api_router.include_router(make_service_workflow_router(db, get_current_user, require_admin))
 api_router.include_router(make_district_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_expense_approval_router(db, get_current_user, require_admin, log_audit_entry))
-app.include_router(make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, LOCAL_STORAGE_DIR))
+app.include_router(make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, LOCAL_STORAGE_DIR, storage_service=storage_service, sync_db_getter=get_sync_db))
 app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,

@@ -6,7 +6,9 @@ from typing import List, Optional, Dict, Any
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Header
-from fastapi.responses import Response, FileResponse
+from fastapi.responses import Response, FileResponse, RedirectResponse
+from fastapi.concurrency import run_in_threadpool
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 
@@ -213,7 +215,7 @@ async def seed_master_services(db):
             }
             await db.service_catalogue.insert_one(doc)
 
-def make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit, uploads_dir: Path):
+def make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit, uploads_dir: Path, storage_service=None, sync_db_getter=None):
     router = APIRouter(prefix="", tags=["Customer Portal & Service Request Management"])
 
     # Middleware helper to get customer context
@@ -468,39 +470,55 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
         if current.role == "customer" and sr.get("customer_id") != current.customer_id and sr.get("customer_user_id") != current.user_id:
             raise HTTPException(status_code=403, detail="Unauthorized: Access denied to this service request")
 
-        # Read file bytes & enforce 10MB limit
+        # Read file bytes & enforce 10MB limit & allowed types (PDF, Word, Excel, Images)
         content = await file.read()
-        max_bytes = 10 * 1024 * 1024
-        if len(content) > max_bytes:
-            raise HTTPException(status_code=400, detail="File exceeds maximum allowed size of 10 MB")
-
-        # Enforce permitted file extensions
-        ext = (file.filename.split(".")[-1] or "").lower()
-        if ext not in ["pdf", "jpg", "jpeg", "png"]:
-            raise HTTPException(status_code=400, detail="Invalid file format. Allowed formats: PDF, JPG, JPEG, PNG")
+        safe_name, _ = validate_upload_bytes(
+            file.filename,
+            content,
+            10 * 1024 * 1024,
+            [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".xls", ".xlsx"],
+        )
 
         # Secure server-generated storage path
         doc_id = f"doc_{uuid.uuid4().hex[:10]}"
-        safe_filename = f"{doc_id}_{re.sub(r'[^a-zA-Z0-9_.-]', '_', file.filename)}"
-        target_dir = uploads_dir / "service_requests" / sr["id"]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        file_path = target_dir / safe_filename
+        safe_filename = f"{doc_id}_{safe_name}"
+        ct = guess_content_type(safe_name, file.content_type)
 
-        with open(file_path, "wb") as f:
-            f.write(content)
+        if storage_service is not None:
+            skey = storage_service.build_key("service_requests", sr["id"], safe_name, item_id=doc_id)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                skey,
+                content,
+                ct,
+                "service_request",
+                sr["id"],
+                file.filename or safe_name,
+                current.user_id,
+            )
+            rel_path = meta["storage_key"]
+        else:
+            target_dir = uploads_dir / "service_requests" / sr["id"]
+            target_dir.mkdir(parents=True, exist_ok=True)
+            file_path = target_dir / safe_filename
+            with open(file_path, "wb") as f:
+                f.write(content)
+            rel_path = f"service_requests/{sr['id']}/{safe_filename}"
+            meta = {}
 
         doc_meta = {
             "doc_id": doc_id,
-            "file_name": file.filename,
+            "file_name": file.filename or safe_name,
             "safe_filename": safe_filename,
             "file_size": len(content),
-            "mime_type": file.content_type or "application/octet-stream",
+            "mime_type": ct,
             "doc_type": doc_type,
             "uploaded_by_id": current.user_id,
             "uploaded_by_name": current.name,
             "uploaded_by_role": current.role,
             "uploaded_at": now_utc(),
-            "relative_path": f"service_requests/{sr['id']}/{safe_filename}",
+            "relative_path": rel_path,
+            **meta,
         }
 
         await db.service_requests.update_one(
@@ -522,6 +540,9 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
         request_id: str,
         doc_id: str,
         token: Optional[str] = None,
+        download: bool = Query(False),
+        disposition: Optional[str] = Query(None),
+        format: Optional[str] = Query(None),
         authorization: Optional[str] = Header(default=None),
     ):
         tk = None
@@ -555,12 +576,45 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        rel_path = target.get("relative_path")
+        skey = target.get("storage_key") or target.get("relative_path") or ""
+        fname = sanitize_filename(target.get("original_filename") or target.get("file_name", "document"))
+        ct = target.get("mime_type", "application/octet-stream")
+        disp = "attachment" if (download or disposition == "attachment") else "inline"
+
+        if storage_service is not None and storage_service.is_s3_enabled and skey:
+            for cand_key in (skey, storage_service.legacy_path_to_key(skey)):
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    cand_key,
+                    fname,
+                    ct,
+                    disp,
+                    False,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": fname, "content_type": ct}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "no-store, private"})
+
+        if storage_service is not None and skey:
+            sync_db = sync_db_getter() if sync_db_getter else None
+            try:
+                data, ct_loaded = await run_in_threadpool(storage_service.get_bytes_with_fallback, skey, sync_db, doc_id, fname)
+                if format == "json":
+                    return {"url": f"/api/service-requests/{request_id}/documents/{doc_id}?token={tk}&disposition={disp}", "expires_in": 300, "filename": fname, "content_type": ct_loaded, "legacy_fallback": True}
+                return Response(content=data, media_type=ct_loaded, headers={"Content-Disposition": f'{disp}; filename="{fname}"'})
+            except HTTPException:
+                pass
+
+        rel_path = target.get("relative_path") or skey
         file_path = uploads_dir / rel_path
         if not file_path.exists():
-            raise HTTPException(status_code=404, detail="File on disk not found")
+            raise HTTPException(status_code=404, detail="File not found")
 
-        return FileResponse(file_path, media_type=target.get("mime_type", "application/octet-stream"), filename=target.get("file_name"))
+        return FileResponse(file_path, media_type=ct, filename=fname)
 
     # =========================================================================
     # 4. CUSTOMER MY SERVICE REQUESTS (Section 4.D)

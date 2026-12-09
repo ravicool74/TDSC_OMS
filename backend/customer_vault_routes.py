@@ -3,12 +3,14 @@ import uuid
 from datetime import datetime, timezone, date
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Header, Response
+from fastapi.responses import RedirectResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
-from bson.binary import Binary
 from security_vault import encrypt_credential, decrypt_credential, mask_credential, log_audit_entry, now_utc
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
-ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".doc", ".docx", ".xls", ".xlsx"}
+ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".xls", ".xlsx", ".csv"}
 
 PORTAL_PASSWORD_FIELDS = {
     "eproc2_password", "gst_password", "pmgsy_password", "railway_password",
@@ -171,7 +173,7 @@ async def compute_document_expiry_alerts(db) -> ExpiryAlertsSummary:
         alerts=alerts
     )
 
-def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
+def make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=None, sync_db_getter=None):
     router = APIRouter(prefix="/customers", tags=["customer-vault"])
 
     @router.post("/{cid}/credentials/reveal", response_model=RevealCredentialResponse)
@@ -235,43 +237,36 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
             raise HTTPException(status_code=404, detail="Customer not found")
 
         content = await file.read()
-        if len(content) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=400, detail="Document exceeds maximum 10 MB limit")
-
-        ext = os.path.splitext(file.filename)[1].lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"File extension {ext} not allowed. Supported: {', '.join(ALLOWED_EXTENSIONS)}")
-
+        safe_name, _ = validate_upload_bytes(file.filename, content, MAX_FILE_SIZE, ALLOWED_EXTENSIONS)
         doc_id = f"cdoc_{uuid.uuid4().hex[:10]}"
-        storage_dir = os.path.join("uploads", "customer_docs", cust["id"])
-        os.makedirs(storage_dir, exist_ok=True)
-        file_path = os.path.join(storage_dir, f"{doc_id}_{file.filename}")
-        with open(file_path, "wb") as f:
-            f.write(content)
+        ct = guess_content_type(safe_name, file.content_type)
 
-        # Persist permanently to MongoDB app_storage (survives Render restarts)
-        try:
-            await db.app_storage.update_one(
-                {"path": file_path},
-                {"$set": {
-                    "path": file_path,
-                    "doc_id": doc_id,
-                    "cid": cust["id"],
-                    "data": Binary(content),
-                    "content_type": file.content_type or "application/octet-stream",
-                    "size": len(content),
-                    "filename": file.filename,
-                    "updated_at": now_utc().isoformat(),
-                }},
-                upsert=True
+        if storage_service is not None:
+            storage_key = storage_service.build_key("customer_docs", cust["id"], safe_name, item_id=doc_id)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                storage_key,
+                content,
+                ct,
+                "customer",
+                cust["id"],
+                file.filename or safe_name,
+                getattr(current, "user_id", None),
+                "sensitive_kyc",
             )
-        except Exception as e:
-            pass
+            file_path = meta["storage_key"]
+        else:
+            storage_dir = os.path.join("uploads", "customer_docs", cust["id"])
+            os.makedirs(storage_dir, exist_ok=True)
+            file_path = os.path.join(storage_dir, f"{doc_id}_{safe_name}")
+            with open(file_path, "wb") as f:
+                f.write(content)
+            meta = {}
 
         effective_issue = issue_date or document_date
         doc_entry = {
             "id": doc_id,
-            "name": file.filename,
+            "name": file.filename or safe_name,
             "category": category,
             "doc_type": doc_type,
             "document_no": document_no,
@@ -279,12 +274,13 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
             "issue_date": effective_issue,
             "expiry_date": expiry_date if doc_type == "validity" else None,
             "remarks": remarks,
-            "description": description or file.filename,
+            "description": description or (file.filename or safe_name),
             "size": len(content),
             "size_mb": round(len(content) / (1024 * 1024), 2),
-            "content_type": file.content_type or "application/octet-stream",
+            "content_type": ct,
             "file_path": file_path,
             "uploaded_at": now_utc(),
+            **meta,
         }
 
         await db.customers.update_one({"_id": cust["_id"]}, {"$push": {"documents": doc_entry}})
@@ -341,41 +337,38 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
 
         if file and file.filename:
             content = await file.read()
-            if len(content) > MAX_FILE_SIZE:
-                raise HTTPException(status_code=400, detail="Document exceeds maximum 10 MB limit")
-            ext = os.path.splitext(file.filename)[1].lower()
-            if ext not in ALLOWED_EXTENSIONS:
-                raise HTTPException(status_code=400, detail=f"File extension {ext} not allowed.")
+            safe_name, _ = validate_upload_bytes(file.filename, content, MAX_FILE_SIZE, ALLOWED_EXTENSIONS)
+            ct = guess_content_type(safe_name, file.content_type)
+            old_key = target.get("storage_key") or target.get("file_path")
 
-            storage_dir = os.path.join("uploads", "customer_docs", cust["id"])
-            os.makedirs(storage_dir, exist_ok=True)
-            file_path = os.path.join(storage_dir, f"{doc_id}_{file.filename}")
-            with open(file_path, "wb") as f:
-                f.write(content)
-
-            # Persist permanently to MongoDB app_storage
-            try:
-                await db.app_storage.update_one(
-                    {"path": file_path},
-                    {"$set": {
-                        "path": file_path,
-                        "doc_id": doc_id,
-                        "cid": cust["id"],
-                        "data": Binary(content),
-                        "content_type": file.content_type or "application/octet-stream",
-                        "size": len(content),
-                        "filename": file.filename,
-                        "updated_at": now_utc().isoformat(),
-                    }},
-                    upsert=True
+            if storage_service is not None:
+                storage_key = storage_service.build_key("customer_docs", cust["id"], safe_name, item_id=doc_id)
+                meta = await run_in_threadpool(
+                    storage_service.put_bytes,
+                    storage_key,
+                    content,
+                    ct,
+                    "customer",
+                    cust["id"],
+                    file.filename or safe_name,
+                    getattr(current, "user_id", None),
+                    "sensitive_kyc",
                 )
-            except Exception:
-                pass
+                file_path = meta["storage_key"]
+                if old_key and old_key != file_path:
+                    await run_in_threadpool(storage_service.delete_object, old_key)
+                updates.update(meta)
+            else:
+                storage_dir = os.path.join("uploads", "customer_docs", cust["id"])
+                os.makedirs(storage_dir, exist_ok=True)
+                file_path = os.path.join(storage_dir, f"{doc_id}_{safe_name}")
+                with open(file_path, "wb") as f:
+                    f.write(content)
 
-            updates["name"] = file.filename
+            updates["name"] = file.filename or safe_name
             updates["size"] = len(content)
             updates["size_mb"] = round(len(content) / (1024 * 1024), 2)
-            updates["content_type"] = file.content_type or "application/octet-stream"
+            updates["content_type"] = ct
             updates["file_path"] = file_path
 
         # Update document in array
@@ -395,9 +388,12 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
         cid: str,
         doc_id: str,
         token: Optional[str] = None,
+        download: bool = Query(False),
+        disposition: Optional[str] = Query(None),
+        format: Optional[str] = Query(None),
         authorization: Optional[str] = Header(None)
     ):
-        """Direct file download for a customer document with attachment header."""
+        """Authenticated, role-authorized download/preview for customer KYC documents via signed URL or safe fallback."""
         if not authorization and token:
             authorization = f"Bearer {token}"
         if not authorization or not authorization.startswith("Bearer "):
@@ -407,62 +403,111 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
         if not session:
             raise HTTPException(status_code=401, detail="Invalid session")
 
+        user_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
+        if not user_doc:
+            raise HTTPException(status_code=401, detail="User not found")
+
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
+
+        # Strict authorization for Aadhaar, PAN and customer KYC vault
+        role = user_doc.get("role", "employee")
+        if role not in ("admin", "super_admin", "manager"):
+            if user_doc.get("customer_id") != cust.get("id") and user_doc.get("user_id") != cust.get("customer_user_id"):
+                raise HTTPException(status_code=403, detail="Unauthorized access to customer sensitive documents")
 
         docs = cust.get("documents", [])
         target = next((d for d in docs if d.get("id") == doc_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        file_path = target.get("file_path", "")
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        cand_paths = [
-            file_path,
-            os.path.join(base_dir, file_path),
-            os.path.join(base_dir, "uploads", file_path.replace("uploads/", "").replace("uploads\\", "")),
-        ]
-        resolved = None
-        for p in cand_paths:
-            if os.path.exists(p) and os.path.isfile(p):
-                resolved = p
-                break
+        storage_key = target.get("storage_key") or target.get("file_path", "")
+        filename = sanitize_filename(target.get("original_filename") or target.get("name", "document"))
+        ct = target.get("mime_type") or target.get("content_type") or guess_content_type(filename)
+        disp = "attachment" if (download or disposition == "attachment") else "inline"
 
-        filename = target.get("name", "document")
-        ct = target.get("content_type") or "application/octet-stream"
+        await log_audit_entry(
+            db=db,
+            user=user_doc,
+            module="customer_documents",
+            action="download" if disp == "attachment" else "preview",
+            record_id=cust.get("id") or cid,
+            old_value=None,
+            new_value={"doc_id": doc_id, "name": filename, "category": target.get("category")},
+        )
 
-        if resolved:
-            with open(resolved, "rb") as f:
-                data = f.read()
+        if storage_service is not None and storage_service.is_s3_enabled and storage_key:
+            for cand_key in (storage_key, storage_service.legacy_path_to_key(storage_key)):
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    cand_key,
+                    filename,
+                    ct,
+                    disp,
+                    True,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {
+                            "url": signed_url,
+                            "expires_in": ttl,
+                            "filename": filename,
+                            "content_type": ct,
+                            "storage_key": cand_key,
+                        }
+                    return RedirectResponse(
+                        url=signed_url,
+                        status_code=307,
+                        headers={"Cache-Control": "no-store, private"},
+                    )
+
+        if storage_service is not None:
+            sync_db = sync_db_getter() if sync_db_getter else None
+            try:
+                data, ct = await run_in_threadpool(
+                    storage_service.get_bytes_with_fallback,
+                    storage_key,
+                    sync_db,
+                    doc_id,
+                    target.get("name", filename),
+                )
+            except HTTPException:
+                # Try async Motor fallback if sync_db was not passed
+                rec = await db.app_storage.find_one({
+                    "$or": [
+                        {"path": storage_key},
+                        {"doc_id": doc_id},
+                        {"filename": target.get("name", filename)},
+                    ]
+                })
+                if rec and rec.get("data"):
+                    data = bytes(rec["data"])
+                    ct = rec.get("content_type") or ct
+                else:
+                    raise
         else:
-            # Fallback to MongoDB app_storage
-            rec = await db.app_storage.find_one({
-                "$or": [
-                    {"path": file_path},
-                    {"doc_id": doc_id},
-                    {"filename": filename}
-                ]
-            })
-            if rec and rec.get("data"):
-                data = bytes(rec["data"])
-                ct = rec.get("content_type") or ct
-                # Restore to disk
-                try:
-                    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(data)
-                except Exception:
-                    pass
-            else:
-                raise HTTPException(status_code=404, detail="File content not found on server disk or database")
+            raise HTTPException(status_code=404, detail="Storage service unavailable")
+
+        if format == "json":
+            return {
+                "url": f"/api/customers/{cid}/documents/{doc_id}/download?token={tok}&disposition={disp}",
+                "expires_in": 90,
+                "filename": filename,
+                "content_type": ct,
+                "legacy_fallback": True,
+            }
 
         return Response(
             content=data,
             media_type=ct,
             headers={
-                "Content-Disposition": f'inline; filename="{filename}"',
+                "Content-Disposition": f'{disp}; filename="{filename}"',
                 "Content-Length": str(len(data)),
+                "Cache-Control": "no-store, private",
                 "Access-Control-Allow-Origin": "*",
             }
         )
@@ -473,7 +518,7 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
         doc_id: str,
         current: any = Depends(require_admin_or_manager)
     ):
-        """Delete customer document attachment."""
+        """Delete customer document metadata and cloud S3 object cleanly (legacy app_storage untouched)."""
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
@@ -483,11 +528,15 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager):
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        try:
-            if os.path.exists(target.get("file_path", "")):
-                os.remove(target["file_path"])
-        except Exception:
-            pass
+        target_key = target.get("storage_key") or target.get("file_path")
+        if storage_service is not None and target_key:
+            await run_in_threadpool(storage_service.delete_object, target_key)
+        else:
+            try:
+                if os.path.exists(target.get("file_path", "")):
+                    os.remove(target["file_path"])
+            except Exception:
+                pass
 
         await db.customers.update_one({"_id": cust["_id"]}, {"$pull": {"documents": {"id": doc_id}}})
         await log_audit_entry(

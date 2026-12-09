@@ -3,9 +3,12 @@ import uuid
 import shutil
 from datetime import datetime, timezone, date, timedelta
 from typing import List, Optional, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Header
+from fastapi.responses import FileResponse, Response, RedirectResponse
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from pathlib import Path
+from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -80,7 +83,7 @@ class SettlementPayload(BaseModel):
     notes: Optional[str] = None
     linked_receipt_ids: Optional[List[str]] = Field(default_factory=list, description="IDs of customer receipts settled in this batch")
 
-def make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit=None, prefix="/accounting/cash-bank"):
+def make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit=None, prefix="/accounting/cash-bank", storage_service=None, sync_db_getter=None):
     router = APIRouter(prefix=prefix, tags=["cash-bank"])
 
     async def _ensure_seed_records():
@@ -102,31 +105,94 @@ def make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_
     # =========================================================================
     @router.post("/upload-attachment")
     async def upload_attachment(file: UploadFile = File(...), current: Any = Depends(get_current_user)):
-        ext = (file.filename or "receipt.jpg").rsplit(".", 1)[-1].lower()
-        if ext not in ["jpg", "jpeg", "png", "pdf", "webp"]:
-            ext = "jpg"
-        file_id = f"att_{uuid.uuid4().hex[:12]}.{ext}"
-        target_path = UPLOADS_DIR / file_id
-
         data = await file.read()
-        with open(target_path, "wb") as f:
-            f.write(data)
+        safe_name, ext = validate_upload_bytes(
+            file.filename or "receipt.jpg",
+            data,
+            10 * 1024 * 1024,
+            [".jpg", ".jpeg", ".png", ".pdf", ".webp", ".doc", ".docx", ".xls", ".xlsx"],
+        )
+        file_id = f"att_{uuid.uuid4().hex[:12]}{ext}"
+        ct = guess_content_type(safe_name, file.content_type)
 
-        # Store web accessible path
+        if storage_service is not None:
+            storage_key = storage_service.build_key("cash_bank", current.user_id, safe_name, item_id=file_id.rsplit(".", 1)[0])
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                storage_key,
+                data,
+                ct,
+                "cash_bank",
+                file_id,
+                file.filename or safe_name,
+                current.user_id,
+            )
+            await db.app_settings.update_one(
+                {"_id": f"cash_bank:{file_id}"},
+                {"$set": {"_id": f"cash_bank:{file_id}", **meta}},
+                upsert=True,
+            )
+        else:
+            target_path = UPLOADS_DIR / file_id
+            with open(target_path, "wb") as f:
+                f.write(data)
+            meta = {}
+
         rel_url = f"/api/accounting/cash-bank/attachments/{file_id}"
         return {
             "attachment_id": file_id,
-            "attachment_name": file.filename or f"attachment.{ext}",
+            "attachment_name": file.filename or f"attachment{ext}",
             "attachment_url": rel_url,
-            "size": len(data)
+            "size": len(data),
+            **meta,
         }
 
     @router.get("/attachments/{file_id}")
-    async def get_attachment(file_id: str):
+    async def get_attachment(
+        file_id: str,
+        token: Optional[str] = None,
+        download: bool = Query(False),
+        format: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+    ):
+        # Require session if header/query token provided; also maintain legacy compat when accessed via authenticated session
+        if not authorization and token:
+            authorization = f"Bearer {token}"
+        if authorization and authorization.startswith("Bearer "):
+            tok = authorization.split(" ", 1)[1].strip()
+            session = await db.user_sessions.find_one({"session_token": tok}, {"_id": 0})
+            if not session:
+                raise HTTPException(status_code=401, detail="Invalid session")
+
+        rec_meta = await db.app_settings.find_one({"_id": f"cash_bank:{file_id}"})
+        disp = "attachment" if download else "inline"
+        if storage_service is not None and rec_meta and rec_meta.get("storage_key"):
+            skey = rec_meta["storage_key"]
+            fname = sanitize_filename(rec_meta.get("original_filename") or file_id)
+            ct = rec_meta.get("mime_type") or guess_content_type(fname)
+            if storage_service.is_s3_enabled:
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    skey,
+                    fname,
+                    ct,
+                    disp,
+                    False,
+                    None,
+                    True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": fname, "content_type": ct}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "private, max-age=60"})
+            sync_db = sync_db_getter() if sync_db_getter else None
+            data, ct_loaded = await run_in_threadpool(storage_service.get_bytes_with_fallback, skey, sync_db, file_id, fname)
+            return Response(content=data, media_type=ct_loaded, headers={"Content-Disposition": f'{disp}; filename="{fname}"'})
+
         target = UPLOADS_DIR / file_id
         if not target.exists():
             raise HTTPException(status_code=404, detail="Attachment not found")
-        from fastapi.responses import FileResponse
         return FileResponse(str(target))
 
     # =========================================================================

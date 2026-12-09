@@ -367,17 +367,25 @@ def build_invoice_pdf(inv: dict, customer: dict | None = None) -> bytes:
     ]
     if include_sig:
         sig_url = inv.get("signature_url")
-        sig_img_path = None
+        sig_img_source = None
         if sig_url and "/api/invoices/signatures/" in sig_url:
-            fname = sig_url.split("/")[-1]
+            fname = sig_url.split("/")[-1].split("?")[0]
             local_p = Path(__file__).resolve().parent / "uploads" / "signatures" / fname
             if local_p.exists():
-                sig_img_path = local_p
+                sig_img_source = str(local_p)
+            else:
+                try:
+                    from storage_service import ObjectStorageService
+                    svc = ObjectStorageService(Path(__file__).resolve().parent / "uploads")
+                    raw_sig, _ = svc.get_bytes_with_fallback(f"triveni-business-manager/uploads/signatures/{fname}")
+                    sig_img_source = BytesIO(raw_sig)
+                except Exception:
+                    pass
 
-        if sig_img_path:
+        if sig_img_source:
             signatory_lines.append(Spacer(1, 4))
             try:
-                signatory_lines.append(RLImage(str(sig_img_path), width=35 * mm, height=14 * mm))
+                signatory_lines.append(RLImage(sig_img_source, width=35 * mm, height=14 * mm))
             except Exception:
                 pass
             signatory_lines.append(Spacer(1, 4))
