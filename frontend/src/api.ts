@@ -1023,6 +1023,42 @@ export const api = {
   },
 
   // Public Website Inquiries (Leads)
+  submitPublicInquiry: async (data: {
+    service: string;
+    name: string;
+    phone: string;
+    email: string;
+    firm?: string;
+    notes?: string;
+    source?: string;
+  }) => {
+    const res = await fetch(`${getBaseUrl()}/api/public/inquiries`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    const text = await res.text();
+    let body: any = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    if (!res.ok) {
+      let msg = `Submission failed (${res.status})`;
+      if (body && typeof body === 'object') {
+        if (Array.isArray(body.detail) && body.detail[0]?.msg) {
+          msg = String(body.detail[0].msg);
+        } else if (typeof body.detail === 'string') {
+          msg = body.detail;
+        } else if (body.message) {
+          msg = String(body.message);
+        }
+      }
+      throw new Error(msg);
+    }
+    return body as { success: boolean; inquiryId: string; message: string };
+  },
   getPublicInquiriesSummary: async () => {
     return request<PublicInquiriesSummary>('/inquiries/summary');
   },

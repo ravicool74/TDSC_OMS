@@ -19,9 +19,11 @@ function AuthGate() {
 
   useEffect(() => {
     if (loading) return;
-    const inAuth = segments[0] === 'login';
+    const seg0 = segments[0] as string | undefined;
+    const inAuth = seg0 === 'login';
+    const isPublicRoute = inAuth || seg0 === 'enquiry' || seg0 === 'public-inquiry';
     const isCustomer = user?.role === 'customer';
-    if (!user && !inAuth) {
+    if (!user && !isPublicRoute) {
       router.replace('/login');
     } else if (user && inAuth) {
       if (isCustomer) {
@@ -29,13 +31,13 @@ function AuthGate() {
       } else {
         router.replace('/(tabs)/dashboard');
       }
-    } else if (user && ((segments as string[]).length === 0 || (segments[0] as string) === 'index')) {
+    } else if (user && ((segments as string[]).length === 0 || seg0 === 'index')) {
       if (isCustomer) {
         router.replace('/customer/dashboard' as any);
       } else {
         router.replace('/(tabs)/dashboard');
       }
-    } else if (user && isCustomer && segments[0] === '(tabs)') {
+    } else if (user && isCustomer && seg0 === '(tabs)') {
       router.replace('/customer/dashboard' as any);
     }
   }, [user, loading, segments, router]);
@@ -44,6 +46,8 @@ function AuthGate() {
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Screen name="index" />
       <Stack.Screen name="login" />
+      <Stack.Screen name="enquiry" />
+      <Stack.Screen name="public-inquiry" />
       <Stack.Screen name="(tabs)" />
       <Stack.Screen name="customer" />
       <Stack.Screen name="+not-found" />

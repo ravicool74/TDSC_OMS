@@ -3,11 +3,13 @@ import { View, Text, StyleSheet, TextInput, Pressable, KeyboardAvoidingView, Pla
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
 import { colors, spacing, radius, font } from '@/src/theme';
 import { useAuth } from '@/src/AuthContext';
 import { PrimaryButton } from '@/src/ui';
 
 export default function LoginScreen() {
+  const router = useRouter();
   const { loginEmail, loginGoogle } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -70,6 +72,26 @@ export default function LoginScreen() {
               <Text style={styles.googleText}>Continue with Google</Text>
             </Pressable>
           </View>
+
+          <View style={styles.publicBox}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <View style={styles.publicIcon}>
+                <Ionicons name="globe-outline" size={20} color="#0284C7" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.publicTitle}>Need DSC, GST, ISO, EPFO or Tender Service?</Text>
+                <Text style={styles.publicSub}>Submit a public enquiry without logging in.</Text>
+              </View>
+            </View>
+            <Pressable
+              testID="btn-public-enquiry"
+              onPress={() => router.push('/enquiry' as any)}
+              style={styles.publicBtn}
+            >
+              <Ionicons name="paper-plane-outline" size={16} color="#FFFFFF" />
+              <Text style={styles.publicBtnText}>Submit Public Enquiry</Text>
+            </Pressable>
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -95,4 +117,10 @@ const styles = StyleSheet.create({
   dividerText: { color: colors.muted, fontSize: font.sm },
   googleBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, minHeight: 48, backgroundColor: colors.surface },
   googleText: { color: colors.onSurface, fontWeight: '600', fontSize: font.lg },
+  publicBox: { backgroundColor: '#F0F9FF', marginHorizontal: spacing.lg, marginTop: spacing.lg, marginBottom: spacing.xl, borderRadius: radius.lg, padding: spacing.lg, borderWidth: 1, borderColor: '#BAE6FD', gap: spacing.md },
+  publicIcon: { width: 40, height: 40, borderRadius: 10, backgroundColor: '#E0F2FE', alignItems: 'center', justifyContent: 'center' },
+  publicTitle: { fontSize: font.base, fontWeight: '700', color: '#0C4A6E' },
+  publicSub: { fontSize: font.xs, color: '#0369A1', marginTop: 2 },
+  publicBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#0284C7', borderRadius: radius.md, paddingVertical: 12 },
+  publicBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: font.base },
 });
