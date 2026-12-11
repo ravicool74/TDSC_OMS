@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Linking,
   Modal,
   Platform,
@@ -18,6 +19,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import {
   api,
+  InquiryChatMessage,
+  InquiryStaffMember,
   InquiryStatus,
   PublicInquiriesSummary,
   PublicInquiry,
@@ -40,7 +43,7 @@ const STATUS_META: Record<
 
 const ALL_STATUSES: InquiryStatus[] = ['new', 'contacted', 'in_progress', 'converted', 'closed'];
 
-function formatDateTime(iso?: string): string {
+function formatDateTime(iso?: string | null): string {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
@@ -71,6 +74,9 @@ export default function PublicInquiriesScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { user } = useAuth();
+  const isAdminOrManager = ['admin', 'super_admin', 'manager', 'branch_manager', 'assistant_branch_manager'].includes(
+    (user?.role || '').toLowerCase()
+  );
 
   const [inquiries, setInquiries] = useState<PublicInquiry[]>([]);
   const [summary, setSummary] = useState<PublicInquiriesSummary>({
@@ -78,9 +84,11 @@ export default function PublicInquiriesScreen() {
     newCount: 0,
     inProgressCount: 0,
     convertedCount: 0,
+    myAssignedCount: 0,
+    unassignedCount: 0,
   });
   const [services, setServices] = useState<string[]>([]);
-  const [staffList, setStaffList] = useState<any[]>([]);
+  const [staffList, setStaffList] = useState<InquiryStaffMember[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -91,6 +99,7 @@ export default function PublicInquiriesScreen() {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [serviceFilter, setServiceFilter] = useState<string>('all');
+  const [assignedFilter, setAssignedFilter] = useState<string>('all');
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
@@ -101,10 +110,18 @@ export default function PublicInquiriesScreen() {
 
   // Modals
   const [serviceModalOpen, setServiceModalOpen] = useState(false);
+  const [staffFilterModalOpen, setStaffFilterModalOpen] = useState(false);
   const [statusModalTarget, setStatusModalTarget] = useState<PublicInquiry | null>(null);
   const [staffModalTarget, setStaffModalTarget] = useState<PublicInquiry | null>(null);
   const [notesModalTarget, setNotesModalTarget] = useState<PublicInquiry | null>(null);
   const [followUpDraft, setFollowUpDraft] = useState('');
+
+  // Chat Modal state
+  const [chatTarget, setChatTarget] = useState<PublicInquiry | null>(null);
+  const [chatMessages, setChatMessages] = useState<InquiryChatMessage[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatSending, setChatSending] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -120,6 +137,7 @@ export default function PublicInquiriesScreen() {
       const res = await api.getPublicInquiries({
         status: statusFilter,
         service: serviceFilter,
+        assigned_to: assignedFilter,
         search: debouncedSearch,
         page,
         limit: 20,
@@ -135,7 +153,7 @@ export default function PublicInquiriesScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [statusFilter, serviceFilter, debouncedSearch, page]);
+  }, [statusFilter, serviceFilter, assignedFilter, debouncedSearch, page]);
 
   useEffect(() => {
     if (user?.role === 'customer') {
@@ -146,19 +164,59 @@ export default function PublicInquiriesScreen() {
   }, [loadInquiries, user?.role, router]);
 
   useEffect(() => {
-    if (user?.role === 'customer') return;
+    if (!user || user.role === 'customer') return;
     api
-      .get<any[]>('/users')
+      .getInquiryStaff()
       .then((list) => {
-        const staff = (list || []).filter(
-          (u: any) => u?.role !== 'customer' && (u?.status === 'active' || !u?.status)
-        );
-        setStaffList(staff);
+        if (Array.isArray(list)) setStaffList(list);
       })
-      .catch(() => {
-        // Optional helper dropdown list
-      });
-  }, [user?.role]);
+      .catch(() => {});
+  }, [user]);
+
+  const fetchChatMessages = useCallback(async (inquiryId: string, silent = false) => {
+    if (!silent) setChatLoading(true);
+    try {
+      const msgs = await api.getInquiryChat(inquiryId);
+      setChatMessages(Array.isArray(msgs) ? msgs : []);
+    } catch (e: any) {
+      if (!silent) notify(e?.message || 'Failed to load inquiry chat');
+    } finally {
+      if (!silent) setChatLoading(false);
+    }
+  }, []);
+
+  const openChatModal = (inq: PublicInquiry) => {
+    setChatTarget(inq);
+    setChatMessages([]);
+    setChatDraft('');
+    fetchChatMessages(inq.id);
+  };
+
+  useEffect(() => {
+    if (!chatTarget) return;
+    const id = chatTarget.id;
+    const iv = setInterval(() => {
+      fetchChatMessages(id, true);
+    }, 5000);
+    return () => clearInterval(iv);
+  }, [chatTarget, fetchChatMessages]);
+
+  const handleSendChat = async () => {
+    if (!chatTarget) return;
+    const text = chatDraft.trim();
+    if (!text) return;
+    setChatSending(true);
+    try {
+      await api.sendInquiryChat(chatTarget.id, text);
+      setChatDraft('');
+      await fetchChatMessages(chatTarget.id, true);
+      loadInquiries();
+    } catch (e: any) {
+      notify(e?.message || 'Failed to send chat message');
+    } finally {
+      setChatSending(false);
+    }
+  };
 
   const handleStatusChange = async (inq: PublicInquiry, nextStatus: InquiryStatus) => {
     if (inq.status === nextStatus) {
@@ -183,10 +241,10 @@ export default function PublicInquiriesScreen() {
     setSavingId(inq.id);
     try {
       await api.updatePublicInquiry(inq.id, { assignedTo: staffId });
-      notify(staffId ? 'Staff assigned to inquiry' : 'Staff unassigned');
+      notify(staffId ? 'Inquiry assigned to user' : 'Assignment cleared');
       await loadInquiries();
     } catch (e: any) {
-      notify(e?.message || 'Failed to assign staff');
+      notify(e?.message || 'Failed to assign user');
     } finally {
       setSavingId(null);
     }
@@ -246,6 +304,15 @@ export default function PublicInquiriesScreen() {
     }
   };
 
+  const selectedStaffName =
+    assignedFilter === 'all'
+      ? 'All Staff Users'
+      : assignedFilter === 'me'
+        ? 'Assigned to Me'
+        : assignedFilter === 'unassigned'
+          ? 'Unassigned'
+          : staffList.find((s) => s.user_id === assignedFilter)?.name || 'Selected Staff';
+
   if (loading && !refreshing) {
     return <ScreenLoader />;
   }
@@ -265,16 +332,29 @@ export default function PublicInquiriesScreen() {
           <Ionicons name="arrow-back" size={20} color={colors.onSurface} />
         </Pressable>
         <View style={{ flex: 1 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <Text style={styles.headerTitle}>Public Inquiries</Text>
             {summary.newCount > 0 && (
               <View style={styles.headerNewBadge}>
                 <Text style={styles.headerNewBadgeText}>{summary.newCount} NEW</Text>
               </View>
             )}
+            {isAdminOrManager && (
+              <View style={styles.oversightBadge}>
+                <Text style={styles.oversightBadgeText}>ADMIN VIEW</Text>
+              </View>
+            )}
           </View>
-          <Text style={styles.headerSub}>Website Leads & Service Inquiries</Text>
+          <Text style={styles.headerSub}>Website Leads, User Assignment & Team Chat</Text>
         </View>
+        <Pressable
+          onPress={() => router.push('/enquiry' as any)}
+          style={styles.publicLinkBtn}
+          testID="btn-open-public-form"
+        >
+          <Ionicons name="add-circle-outline" size={16} color="#0284C7" />
+          <Text style={styles.publicLinkBtnText}>Public Form</Text>
+        </Pressable>
         <Pressable
           onPress={() => {
             setRefreshing(true);
@@ -307,6 +387,7 @@ export default function PublicInquiriesScreen() {
           <Pressable
             onPress={() => {
               setStatusFilter('all');
+              setAssignedFilter('all');
               setPage(1);
             }}
             style={[
@@ -365,6 +446,52 @@ export default function PublicInquiriesScreen() {
           </Pressable>
         </View>
 
+        {/* Assignment Scope Quick Tabs */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.scopeTabsRow}
+        >
+          <Pressable
+            onPress={() => {
+              setAssignedFilter('all');
+              setPage(1);
+            }}
+            style={[styles.scopeChip, assignedFilter === 'all' && styles.scopeChipActive]}
+            testID="scope-all"
+          >
+            <Text style={[styles.scopeChipText, assignedFilter === 'all' && styles.scopeChipTextActive]}>
+              All Enquiries ({summary.total})
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              setAssignedFilter('me');
+              setPage(1);
+            }}
+            style={[styles.scopeChip, assignedFilter === 'me' && styles.scopeChipActive]}
+            testID="scope-me"
+          >
+            <Text style={[styles.scopeChipText, assignedFilter === 'me' && styles.scopeChipTextActive]}>
+              Assigned to Me ({summary.myAssignedCount ?? 0})
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              setAssignedFilter('unassigned');
+              setPage(1);
+            }}
+            style={[styles.scopeChip, assignedFilter === 'unassigned' && styles.scopeChipActive]}
+            testID="scope-unassigned"
+          >
+            <Text style={[styles.scopeChipText, assignedFilter === 'unassigned' && styles.scopeChipTextActive]}>
+              Unassigned ({summary.unassignedCount ?? 0})
+            </Text>
+          </Pressable>
+        </ScrollView>
+
         {/* Filter Bar */}
         <View style={styles.filterCard}>
           <View style={styles.searchRow}>
@@ -372,7 +499,7 @@ export default function PublicInquiriesScreen() {
             <TextInput
               value={searchText}
               onChangeText={setSearchText}
-              placeholder="Search by name, phone, email, firm..."
+              placeholder="Search by name, phone, email, firm, assigned user..."
               placeholderTextColor={colors.muted}
               style={styles.searchInput}
               testID="input-search-inquiries"
@@ -397,18 +524,31 @@ export default function PublicInquiriesScreen() {
               <Ionicons name="chevron-down" size={15} color={colors.muted} />
             </Pressable>
 
-            {(statusFilter !== 'all' || serviceFilter !== 'all' || !!searchText) && (
+            <Pressable
+              onPress={() => setStaffFilterModalOpen(true)}
+              style={styles.serviceSelectBtn}
+              testID="btn-filter-staff"
+            >
+              <Ionicons name="people-outline" size={16} color="#0284C7" />
+              <Text style={styles.serviceSelectText} numberOfLines={1}>
+                {selectedStaffName}
+              </Text>
+              <Ionicons name="chevron-down" size={15} color={colors.muted} />
+            </Pressable>
+
+            {(statusFilter !== 'all' || serviceFilter !== 'all' || assignedFilter !== 'all' || !!searchText) && (
               <Pressable
                 onPress={() => {
                   setStatusFilter('all');
                   setServiceFilter('all');
+                  setAssignedFilter('all');
                   setSearchText('');
                   setPage(1);
                 }}
                 style={styles.clearFilterBtn}
                 testID="btn-clear-filters"
               >
-                <Text style={styles.clearFilterText}>Reset Filters</Text>
+                <Text style={styles.clearFilterText}>Reset</Text>
               </Pressable>
             )}
           </View>
@@ -451,13 +591,14 @@ export default function PublicInquiriesScreen() {
           <EmptyState
             icon="globe-outline"
             title="No inquiries found"
-            subtitle="Website inquiries submitted from your landing page will appear here."
+            subtitle="Website inquiries submitted from your public page will appear here."
           />
         ) : (
           <View style={{ gap: spacing.md }}>
             {inquiries.map((inq) => {
               const stMeta = STATUS_META[inq.status] || STATUS_META.new;
               const isBusy = savingId === inq.id || convertingId === inq.id;
+              const chatCount = inq.chatCount || 0;
               return (
                 <View key={inq.id} style={styles.card} testID={`inquiry-card-${inq.id}`}>
                   {/* Top Row: Date + ID + Service Badge + Status Selector */}
@@ -470,6 +611,11 @@ export default function PublicInquiriesScreen() {
                         <View style={styles.sourceBadge}>
                           <Text style={styles.sourceBadgeText}>{(inq.source || 'website').toUpperCase()}</Text>
                         </View>
+                        {inq.assignedTo === user?.user_id && (
+                          <View style={styles.mineBadge}>
+                            <Text style={styles.mineBadgeText}>MINE</Text>
+                          </View>
+                        )}
                       </View>
                       <Text style={styles.dateText}>
                         {formatDateTime(inq.createdAt)} • ID: {inq.id}
@@ -508,7 +654,7 @@ export default function PublicInquiriesScreen() {
                     )}
                   </View>
 
-                  {/* Contact Actions: Phone tel:, WhatsApp wa.me, Email */}
+                  {/* Contact Actions */}
                   <View style={styles.contactRow}>
                     <Pressable
                       onPress={() => openExternal(`tel:${inq.phone}`, 'Phone')}
@@ -563,7 +709,21 @@ export default function PublicInquiriesScreen() {
                     </Text>
                   </Pressable>
 
-                  {/* Footer Controls: Assigned Staff Selector + Convert to Client */}
+                  {/* Latest Chat Preview Snippet (Admin & Team visibility) */}
+                  {!!inq.lastChatPreview && (
+                    <Pressable
+                      onPress={() => openChatModal(inq)}
+                      style={styles.chatPreviewBox}
+                    >
+                      <Ionicons name="chatbubble-ellipses-outline" size={14} color="#1D4ED8" />
+                      <Text style={styles.chatPreviewText} numberOfLines={1}>
+                        <Text style={{ fontWeight: '700' }}>{inq.lastChatBy || 'Staff'}: </Text>
+                        {inq.lastChatPreview}
+                      </Text>
+                    </Pressable>
+                  )}
+
+                  {/* Footer Controls: Assigned Staff Selector + Claim + Chat + Convert */}
                   <View style={styles.cardFooter}>
                     <Pressable
                       onPress={() => !isBusy && setStaffModalTarget(inq)}
@@ -572,9 +732,34 @@ export default function PublicInquiriesScreen() {
                     >
                       <Ionicons name="person-outline" size={15} color={colors.onSurface} />
                       <Text style={styles.assignBtnText} numberOfLines={1}>
-                        {inq.assignedToName ? `Assigned: ${inq.assignedToName}` : 'Assign Staff'}
+                        {inq.assignedToName ? `Assigned: ${inq.assignedToName}` : 'Assign to User'}
                       </Text>
                       <Ionicons name="chevron-down" size={14} color={colors.muted} />
+                    </Pressable>
+
+                    {!inq.assignedTo && user?.user_id && (
+                      <Pressable
+                        onPress={() => !isBusy && handleAssignStaff(inq, user.user_id)}
+                        style={styles.claimBtn}
+                        testID={`btn-claim-${inq.id}`}
+                      >
+                        <Ionicons name="hand-left-outline" size={14} color="#0284C7" />
+                        <Text style={styles.claimBtnText}>Assign to Me</Text>
+                      </Pressable>
+                    )}
+
+                    <Pressable
+                      onPress={() => openChatModal(inq)}
+                      style={styles.chatBtn}
+                      testID={`btn-chat-${inq.id}`}
+                    >
+                      <Ionicons name="chatbubbles" size={15} color="#FFFFFF" />
+                      <Text style={styles.chatBtnText}>Chat</Text>
+                      {chatCount > 0 && (
+                        <View style={styles.chatCountBadge}>
+                          <Text style={styles.chatCountBadgeText}>{chatCount}</Text>
+                        </View>
+                      )}
                     </Pressable>
 
                     {inq.converted_customer_id ? (
@@ -674,6 +859,74 @@ export default function PublicInquiriesScreen() {
         </View>
       </Modal>
 
+      {/* Staff Filter Modal */}
+      <Modal
+        visible={staffFilterModalOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setStaffFilterModalOpen(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalBox}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Filter by Assigned User</Text>
+              <Pressable onPress={() => setStaffFilterModalOpen(false)}>
+                <Ionicons name="close" size={22} color={colors.muted} />
+              </Pressable>
+            </View>
+            <ScrollView style={{ maxHeight: 420 }}>
+              {[
+                { id: 'all', label: 'All Staff Users', sub: 'Show enquiries across entire team' },
+                { id: 'me', label: 'Assigned to Me', sub: 'Your personal assigned enquiries' },
+                { id: 'unassigned', label: 'Unassigned', sub: 'Pending staff assignment' },
+              ].map((opt) => (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => {
+                    setAssignedFilter(opt.id);
+                    setPage(1);
+                    setStaffFilterModalOpen(false);
+                  }}
+                  style={[styles.modalRow, assignedFilter === opt.id && styles.modalRowActive]}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.modalRowText, assignedFilter === opt.id && { color: colors.brandPrimary, fontWeight: '700' }]}>
+                      {opt.label}
+                    </Text>
+                    <Text style={{ fontSize: font.xs, color: colors.muted }}>{opt.sub}</Text>
+                  </View>
+                  {assignedFilter === opt.id && <Ionicons name="checkmark" size={18} color={colors.brandPrimary} />}
+                </Pressable>
+              ))}
+              {staffList.map((st) => {
+                const selected = assignedFilter === st.user_id;
+                return (
+                  <Pressable
+                    key={st.user_id}
+                    onPress={() => {
+                      setAssignedFilter(st.user_id);
+                      setPage(1);
+                      setStaffFilterModalOpen(false);
+                    }}
+                    style={[styles.modalRow, selected && styles.modalRowActive]}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.modalRowText, selected && { color: colors.brandPrimary, fontWeight: '700' }]}>
+                        {st.name || st.email}
+                      </Text>
+                      <Text style={{ fontSize: font.xs, color: colors.muted }}>
+                        {st.designation || st.role || 'Staff'} • {st.email}
+                      </Text>
+                    </View>
+                    {selected && <Ionicons name="checkmark" size={18} color={colors.brandPrimary} />}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* Status Change Modal */}
       <Modal
         visible={!!statusModalTarget}
@@ -722,7 +975,7 @@ export default function PublicInquiriesScreen() {
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Assign Staff Member</Text>
+              <Text style={styles.modalTitle}>Assign Inquiry to User</Text>
               <Pressable onPress={() => setStaffModalTarget(null)}>
                 <Ionicons name="close" size={22} color={colors.muted} />
               </Pressable>
@@ -805,6 +1058,131 @@ export default function PublicInquiriesScreen() {
           </View>
         </View>
       </Modal>
+
+      {/* Inquiry Chat Modal */}
+      <Modal
+        visible={!!chatTarget}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setChatTarget(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.modalBox, { height: '82%', maxHeight: '88%', paddingBottom: 0 }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="chatbubbles" size={18} color={colors.brandPrimary} />
+                  <Text style={styles.modalTitle} numberOfLines={1}>
+                    {chatTarget?.name} • Chat
+                  </Text>
+                </View>
+                <Text style={{ fontSize: font.xs, color: colors.muted, marginTop: 2 }} numberOfLines={1}>
+                  {chatTarget?.service} •{' '}
+                  {chatTarget?.assignedToName ? `Assigned: ${chatTarget.assignedToName}` : 'Unassigned'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => chatTarget && fetchChatMessages(chatTarget.id)}
+                style={{ padding: 6, marginRight: 6 }}
+              >
+                <Ionicons name="refresh" size={19} color={colors.brandPrimary} />
+              </Pressable>
+              <Pressable onPress={() => setChatTarget(null)}>
+                <Ionicons name="close" size={22} color={colors.muted} />
+              </Pressable>
+            </View>
+
+            <ScrollView
+              style={{ flex: 1, backgroundColor: '#F8FAFC' }}
+              contentContainerStyle={{ padding: spacing.md, gap: spacing.sm }}
+            >
+              {chatLoading ? (
+                <ActivityIndicator size="small" color={colors.brandPrimary} style={{ marginTop: 24 }} />
+              ) : chatMessages.length === 0 ? (
+                <View style={{ alignItems: 'center', paddingVertical: spacing.xxl }}>
+                  <Ionicons name="chatbubbles-outline" size={36} color={colors.muted} />
+                  <Text style={{ color: colors.muted, marginTop: 8, fontSize: font.sm }}>
+                    No messages yet. Start a conversation about this enquiry.
+                  </Text>
+                </View>
+              ) : (
+                chatMessages.map((msg) => {
+                  if (msg.is_system) {
+                    return (
+                      <View key={msg.id} style={styles.sysChatChip}>
+                        <Text style={styles.sysChatText}>{msg.message}</Text>
+                        <Text style={styles.sysChatTime}>{formatDateTime(msg.createdAt)}</Text>
+                      </View>
+                    );
+                  }
+                  const isMine = msg.sender_id === user?.user_id;
+                  return (
+                    <View
+                      key={msg.id}
+                      style={[
+                        styles.chatBubbleWrap,
+                        isMine ? styles.chatBubbleWrapMine : styles.chatBubbleWrapOther,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.chatBubble,
+                          isMine ? styles.chatBubbleMine : styles.chatBubbleOther,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.chatSender,
+                            isMine ? { color: '#DBEAFE' } : { color: colors.brandPrimary },
+                          ]}
+                        >
+                          {msg.sender_name} ({(msg.sender_role || 'staff').toUpperCase()})
+                        </Text>
+                        <Text style={[styles.chatBody, isMine && { color: '#FFFFFF' }]}>
+                          {msg.message}
+                        </Text>
+                        <Text style={[styles.chatTime, isMine && { color: '#BFDBFE' }]}>
+                          {formatDateTime(msg.createdAt)}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })
+              )}
+            </ScrollView>
+
+            <View style={styles.chatComposer}>
+              <TextInput
+                value={chatDraft}
+                onChangeText={setChatDraft}
+                placeholder="Write a message to team / admin..."
+                placeholderTextColor={colors.muted}
+                multiline
+                style={styles.chatInput}
+                testID="input-inquiry-chat"
+              />
+              <Pressable
+                onPress={handleSendChat}
+                disabled={chatSending || !chatDraft.trim()}
+                style={[
+                  styles.chatSendBtn,
+                  (chatSending || !chatDraft.trim()) && { opacity: 0.5 },
+                ]}
+                testID="btn-send-inquiry-chat"
+              >
+                {chatSending ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="send" size={18} color="#FFFFFF" />
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -814,7 +1192,7 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
+    gap: spacing.sm,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
     backgroundColor: colors.surface,
@@ -838,6 +1216,25 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
   },
   headerNewBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '800' },
+  oversightBadge: {
+    backgroundColor: '#E0F2FE',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.pill,
+  },
+  oversightBadgeText: { color: '#0369A1', fontSize: 10, fontWeight: '800' },
+  publicLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.sm,
+  },
+  publicLinkBtnText: { fontSize: font.xs, fontWeight: '700', color: '#0284C7' },
   refreshBtn: {
     width: 38,
     height: 38,
@@ -861,6 +1258,18 @@ const styles = StyleSheet.create({
   },
   summaryValue: { fontSize: font.xxl, fontWeight: '800' },
   summaryLabel: { fontSize: font.xs, fontWeight: '700', color: colors.onSurface, marginTop: 2 },
+  scopeTabsRow: { gap: 8, marginBottom: spacing.md },
+  scopeChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  scopeChipActive: { backgroundColor: '#0284C7', borderColor: '#0284C7' },
+  scopeChipText: { fontSize: font.xs, fontWeight: '700', color: colors.onSurface },
+  scopeChipTextActive: { color: '#FFFFFF' },
   filterCard: {
     backgroundColor: colors.surface,
     borderRadius: radius.md,
@@ -889,7 +1298,7 @@ const styles = StyleSheet.create({
   },
   serviceSelectBtn: {
     flex: 1,
-    minWidth: 180,
+    minWidth: 150,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -955,6 +1364,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.sm,
   },
   sourceBadgeText: { fontSize: 10, fontWeight: '700', color: colors.muted },
+  mineBadge: {
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: radius.sm,
+  },
+  mineBadgeText: { fontSize: 10, fontWeight: '800', color: '#15803D' },
   dateText: { fontSize: font.xs, color: colors.muted, marginTop: 4 },
   statusSelectorBtn: {
     flexDirection: 'row',
@@ -999,6 +1415,18 @@ const styles = StyleSheet.create({
   followUpLabel: { fontSize: 10, fontWeight: '800', color: '#92400E', textTransform: 'uppercase', marginBottom: 2 },
   followUpBody: { fontSize: font.sm, color: '#78350F', lineHeight: 19 },
   followUpPlaceholder: { fontSize: font.xs, color: '#B45309', fontStyle: 'italic' },
+  chatPreviewBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    borderRadius: radius.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+  },
+  chatPreviewText: { flex: 1, fontSize: font.xs, color: '#1E3A8A' },
   cardFooter: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1007,11 +1435,10 @@ const styles = StyleSheet.create({
     borderTopColor: colors.divider,
     paddingTop: spacing.md,
     alignItems: 'center',
-    justifyContent: 'space-between',
   },
   assignBtn: {
     flex: 1,
-    minWidth: 150,
+    minWidth: 145,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -1021,6 +1448,35 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
   },
   assignBtnText: { flex: 1, fontSize: font.xs, fontWeight: '700', color: colors.onSurface },
+  claimBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#F0F9FF',
+    borderWidth: 1,
+    borderColor: '#BAE6FD',
+    borderRadius: radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  claimBtnText: { fontSize: font.xs, fontWeight: '700', color: '#0284C7' },
+  chatBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: colors.brandPrimary,
+    borderRadius: radius.sm,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  chatBtnText: { color: '#FFFFFF', fontSize: font.xs, fontWeight: '800' },
+  chatCountBadge: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  chatCountBadgeText: { color: colors.brandPrimary, fontSize: 10, fontWeight: '800' },
   convertBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1097,5 +1553,59 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     fontSize: font.base,
     color: colors.onSurface,
+  },
+  sysChatChip: {
+    alignSelf: 'center',
+    backgroundColor: '#E4E4E7',
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    marginVertical: 2,
+  },
+  sysChatText: { fontSize: 11, fontWeight: '600', color: '#3F3F46', textAlign: 'center' },
+  sysChatTime: { fontSize: 9, color: '#71717A', marginTop: 1 },
+  chatBubbleWrap: { flexDirection: 'row', marginVertical: 2 },
+  chatBubbleWrapMine: { justifyContent: 'flex-end' },
+  chatBubbleWrapOther: { justifyContent: 'flex-start' },
+  chatBubble: {
+    maxWidth: '82%',
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    gap: 2,
+  },
+  chatBubbleMine: { backgroundColor: colors.brandPrimary },
+  chatBubbleOther: { backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: colors.border },
+  chatSender: { fontSize: 10, fontWeight: '800' },
+  chatBody: { fontSize: font.sm, color: colors.onSurface, lineHeight: 19 },
+  chatTime: { fontSize: 9, color: colors.muted, alignSelf: 'flex-end', marginTop: 2 },
+  chatComposer: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: spacing.sm,
+    padding: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  chatInput: {
+    flex: 1,
+    maxHeight: 100,
+    minHeight: 42,
+    backgroundColor: colors.surfaceSecondary,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 9,
+    fontSize: font.base,
+    color: colors.onSurface,
+  },
+  chatSendBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.md,
+    backgroundColor: colors.brandPrimary,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });

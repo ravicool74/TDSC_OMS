@@ -1062,15 +1062,28 @@ export const api = {
   getPublicInquiriesSummary: async () => {
     return request<PublicInquiriesSummary>('/inquiries/summary');
   },
-  getPublicInquiries: async (params?: { status?: string; service?: string; search?: string; page?: number; limit?: number }) => {
+  getInquiryStaff: async () => {
+    return request<InquiryStaffMember[]>('/inquiries/staff');
+  },
+  getPublicInquiries: async (params?: { status?: string; service?: string; assigned_to?: string; search?: string; page?: number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.status && params.status !== 'all') sp.append('status', params.status);
     if (params?.service && params.service !== 'all') sp.append('service', params.service);
+    if (params?.assigned_to && params.assigned_to !== 'all') sp.append('assigned_to', params.assigned_to);
     if (params?.search?.trim()) sp.append('search', params.search.trim());
     if (params?.page) sp.append('page', String(params.page));
     if (params?.limit) sp.append('limit', String(params.limit));
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return request<PublicInquiriesResponse>(`/inquiries${qs}`);
+  },
+  getInquiryChat: async (inquiryId: string) => {
+    return request<InquiryChatMessage[]>(`/inquiries/${inquiryId}/chat`);
+  },
+  sendInquiryChat: async (inquiryId: string, message: string) => {
+    return request<{ success: boolean; message: InquiryChatMessage }>(`/inquiries/${inquiryId}/chat`, {
+      method: 'POST',
+      body: JSON.stringify({ message }),
+    });
   },
   updatePublicInquiry: async (
     inquiryId: string,
@@ -1172,8 +1185,32 @@ export interface PublicInquiry {
   source?: string;
   converted_customer_id?: string | null;
   converted_customer_code?: string | null;
+  chatCount?: number;
+  lastChatAt?: string | null;
+  lastChatBy?: string | null;
+  lastChatPreview?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface InquiryChatMessage {
+  id: string;
+  inquiry_id: string;
+  sender_id: string;
+  sender_name: string;
+  sender_role: string;
+  message: string;
+  is_system?: boolean;
+  createdAt: string;
+}
+
+export interface InquiryStaffMember {
+  user_id: string;
+  name: string;
+  email: string;
+  role: string;
+  designation?: string | null;
+  department?: string | null;
 }
 
 export interface PublicInquiriesSummary {
@@ -1184,6 +1221,8 @@ export interface PublicInquiriesSummary {
   inProgressCount: number;
   convertedCount: number;
   closedCount?: number;
+  myAssignedCount?: number;
+  unassignedCount?: number;
 }
 
 export interface PublicInquiriesResponse {

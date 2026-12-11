@@ -117,6 +117,8 @@ class _FakeCollection:
             if self._match(d, query):
                 for k, v in (update.get("$set") or {}).items():
                     d[k] = v
+                for k, inc in (update.get("$inc") or {}).items():
+                    d[k] = (d.get(k) or 0) + inc
                 return SimpleNamespace(modified_count=1)
         return SimpleNamespace(modified_count=0)
 
@@ -158,6 +160,8 @@ class _FakeCounters:
 class _FakeDB:
     def __init__(self):
         self.public_inquiries = _FakeCollection()
+        self.inquiry_chats = _FakeCollection()
+        self.notifications = _FakeCollection()
         self.customers = _FakeCollection()
         self.counters = _FakeCounters()
         self.users = _FakeCollection(
@@ -365,6 +369,39 @@ def test_staff_listing_filters_patch_and_convert_to_client(isolated_client):
     assert conv_body["inquiry"]["converted_customer_id"] == conv_body["customer"]["id"]
     assert len(db.customers.docs) == 1
 
+    # Staff assignable directory accessible by regular employee (and rejected for customer)
+    staff_list_res = client.get("/api/inquiries/staff", headers=staff_headers)
+    assert staff_list_res.status_code == 200
+    staff_ids = [u["user_id"] for u in staff_list_res.json()]
+    assert "usr_admin" in staff_ids
+    assert "usr_staff1" in staff_ids
+    assert "usr_cust1" not in staff_ids
+
+    # Filter assigned_to=me
+    mine_res = client.get("/api/inquiries?assigned_to=me", headers=staff_headers).json()
+    assert mine_res["total"] == 1
+    assert mine_res["items"][0]["id"] == r1["inquiryId"]
+
+    # Chat thread: employee posts message, admin posts reply, both + system logs visible
+    admin_headers = {"Authorization": "Bearer admin-token"}
+    msg1 = client.post(
+        f"/api/inquiries/{r1['inquiryId']}/chat",
+        headers=staff_headers,
+        json={"message": "Called client, PAN card received."},
+    )
+    assert msg1.status_code == 201
+    msg2 = client.post(
+        f"/api/inquiries/{r1['inquiryId']}/chat",
+        headers=admin_headers,
+        json={"message": "Approved, proceed with GST filing."},
+    )
+    assert msg2.status_code == 201
+
+    chat_thread = client.get(f"/api/inquiries/{r1['inquiryId']}/chat", headers=admin_headers).json()
+    assert len(chat_thread) >= 3  # includes system assignment/status entry + 2 user chats
+    assert any(m["sender_name"] == "Priya Sharma" and "PAN card received" in m["message"] for m in chat_thread)
+    assert any(m["sender_name"] == "Admin User" and "Approved" in m["message"] for m in chat_thread)
+
 
 def test_rate_limiter_enforced(isolated_client, monkeypatch):
     client, _, _ = isolated_client
@@ -391,7 +428,9 @@ def test_server_app_wires_public_inquiries_routes_and_auth():
     assert "/api/public/inquiries" in openapi_paths
     assert "/api/inquiries" in openapi_paths
     assert "/api/inquiries/summary" in openapi_paths
+    assert "/api/inquiries/staff" in openapi_paths
     assert "/api/inquiries/{inquiry_id}" in openapi_paths
+    assert "/api/inquiries/{inquiry_id}/chat" in openapi_paths
     assert "/api/inquiries/{inquiry_id}/convert-to-client" in openapi_paths
 
     with TestClient(server.app) as client:

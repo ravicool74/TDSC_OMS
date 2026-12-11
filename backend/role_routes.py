@@ -182,7 +182,7 @@ def build_role_menu_matrix(role_id: str) -> dict:
         "more": {
             "operations_services": {
                 "customers": make_menu_item(is_super or is_manager or is_accountant or is_deo or is_field, is_super or is_manager or is_deo),
-                "public_inquiries": make_menu_item(is_super or is_manager or is_accountant or is_deo, is_super or is_manager or is_deo),
+                "public_inquiries": make_menu_item(True, True),
                 "accounting": make_menu_item(is_super or is_manager or is_accountant, is_super or is_manager or is_accountant),
                 "reports": make_menu_item(is_super or is_manager or is_accountant, is_super or is_accountant),
                 "services": make_menu_item(is_super or is_manager or is_deo, is_super),

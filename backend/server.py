@@ -7902,7 +7902,10 @@ async def startup():
             await db.public_inquiries.create_index("id", unique=True)
             await db.public_inquiries.create_index("status")
             await db.public_inquiries.create_index("service")
+            await db.public_inquiries.create_index("assignedTo")
             await db.public_inquiries.create_index([("createdAt", -1)])
+            await db.inquiry_chats.create_index("id", unique=True)
+            await db.inquiry_chats.create_index([("inquiry_id", 1), ("createdAt", 1)])
             await init_customer_portal_indexes(db)
         except Exception as _ie:
             logger.warning(f"Indexes init: {_ie}")

@@ -111,12 +111,7 @@ export default function MoreScreen() {
     { key: 'simple_accounts', id: 'cash_bank', icon: 'cash', label: 'Simple Accounts', route: '/(tabs)/business', color: colors.brandSecondary, testID: 'row-accounts' },
   ].filter(r => {
     if (r.key === 'public_inquiries') {
-      return isStaff && (
-        canView(user, 'more', 'operations_services', 'public_inquiries') ||
-        canView(user, 'more', 'operations_services', 'customers') ||
-        isMenuAllowed(user, 'public_inquiries') ||
-        ['admin', 'super_admin', 'manager', 'branch_manager', 'assistant_branch_manager'].includes(user?.role || '')
-      );
+      return isStaff;
     }
     return canView(user, 'more', 'operations_services', r.key) || isMenuAllowed(user, r.id);
   });

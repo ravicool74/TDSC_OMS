@@ -77,7 +77,7 @@ def _new_inquiry_id() -> str:
 def _serialize_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(doc)
     out.pop("_id", None)
-    for k in ("createdAt", "updatedAt"):
+    for k in ("createdAt", "updatedAt", "lastChatAt"):
         v = out.get(k)
         if isinstance(v, datetime):
             if v.tzinfo is None:
@@ -195,6 +195,18 @@ class InquiryUpdatePayload(BaseModel):
         return norm
 
 
+class InquiryChatMessageCreate(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+
+    @field_validator("message")
+    @classmethod
+    def sanitize_msg(cls, v: str) -> str:
+        cleaned = _sanitize_multiline(v, max_len=2000)
+        if not cleaned:
+            raise ValueError("Message cannot be empty")
+        return cleaned
+
+
 def make_public_inquiries_router(
     db: Any,
     get_current_user: Callable[..., Any],
@@ -235,11 +247,30 @@ def make_public_inquiries_router(
             "source": payload.source or "website",
             "converted_customer_id": None,
             "converted_customer_code": None,
+            "chatCount": 0,
+            "lastChatAt": None,
+            "lastChatBy": None,
+            "lastChatPreview": None,
             "client_ip": client_ip,
             "createdAt": now,
             "updatedAt": now,
         }
         await db.public_inquiries.insert_one(dict(doc))
+
+        # Notify admins/managers about new website lead if notifications collection exists
+        try:
+            await db.notifications.insert_one({
+                "id": f"notif_{uuid.uuid4().hex[:12]}",
+                "recipient_id": "admin",
+                "title": f"New Public Inquiry: {payload.service}",
+                "message": f"{payload.name} ({payload.phone}) submitted a website enquiry.",
+                "notif_type": "public_inquiry",
+                "link": "/inquiries",
+                "is_read": False,
+                "created_at": now,
+            })
+        except Exception:
+            pass
 
         return {
             "success": True,
@@ -247,7 +278,7 @@ def make_public_inquiries_router(
             "message": "Thank you! Your inquiry has been received and our team will contact you shortly.",
         }
 
-    async def _compute_summary() -> Dict[str, int]:
+    async def _compute_summary(current_user_id: Optional[str] = None) -> Dict[str, int]:
         pipeline = [
             {"$group": {"_id": "$status", "count": {"$sum": 1}}},
         ]
@@ -263,6 +294,12 @@ def make_public_inquiries_router(
         in_progress_combined = contacted_count + active_in_progress
         converted_count = counts["converted"]
         closed_count = counts["closed"]
+        my_assigned_count = (
+            await db.public_inquiries.count_documents({"assignedTo": current_user_id})
+            if current_user_id
+            else 0
+        )
+        unassigned_count = await db.public_inquiries.count_documents({"assignedTo": None})
         return {
             "total": total,
             "newCount": new_count,
@@ -271,23 +308,52 @@ def make_public_inquiries_router(
             "inProgressCount": in_progress_combined,
             "convertedCount": converted_count,
             "closedCount": closed_count,
+            "myAssignedCount": my_assigned_count,
+            "unassignedCount": unassigned_count,
         }
 
     @router.get("/inquiries/summary")
     async def get_inquiries_summary(current: Any = Depends(get_current_user)):
         _require_staff(current)
-        return await _compute_summary()
+        return await _compute_summary(getattr(current, "user_id", None))
+
+    @router.get("/inquiries/staff")
+    async def list_inquiry_assignable_staff(current: Any = Depends(get_current_user)):
+        """Return active staff users available for Public Inquiry assignment & oversight."""
+        _require_staff(current)
+        users = await db.users.find(
+            {"role": {"$ne": "customer"}},
+            {
+                "_id": 0,
+                "user_id": 1,
+                "name": 1,
+                "email": 1,
+                "role": 1,
+                "designation": 1,
+                "department": 1,
+                "status": 1,
+            },
+        ).to_list(length=500)
+        active = [
+            u
+            for u in users
+            if (u.get("status") or "active").lower() == "active" and u.get("user_id")
+        ]
+        active.sort(key=lambda u: (u.get("name") or u.get("email") or "").lower())
+        return active
 
     @router.get("/inquiries")
     async def list_inquiries(
         status_filter: Optional[str] = Query(default=None, alias="status"),
         service: Optional[str] = Query(default=None),
+        assigned_to: Optional[str] = Query(default=None),
         search: Optional[str] = Query(default=None),
         page: int = Query(default=1, ge=1),
         limit: int = Query(default=25, ge=1, le=100),
         current: Any = Depends(get_current_user),
     ):
         _require_staff(current)
+        current_uid = getattr(current, "user_id", None)
 
         query: Dict[str, Any] = {}
         if status_filter and status_filter.lower() != "all":
@@ -302,6 +368,14 @@ def make_public_inquiries_router(
         if service and service.lower() != "all":
             query["service"] = {"$regex": f"^{re.escape(service.strip())}$", "$options": "i"}
 
+        if assigned_to and assigned_to.lower() != "all":
+            if assigned_to.lower() == "me":
+                query["assignedTo"] = current_uid
+            elif assigned_to.lower() == "unassigned":
+                query["assignedTo"] = None
+            else:
+                query["assignedTo"] = assigned_to.strip()
+
         if search and search.strip():
             rx = {"$regex": re.escape(search.strip()), "$options": "i"}
             query["$or"] = [
@@ -311,6 +385,7 @@ def make_public_inquiries_router(
                 {"firm": rx},
                 {"service": rx},
                 {"notes": rx},
+                {"assignedToName": rx},
                 {"id": rx},
             ]
 
@@ -324,7 +399,7 @@ def make_public_inquiries_router(
         )
         raw_items = await cursor.to_list(length=limit)
         items = [_serialize_doc(d) for d in raw_items]
-        summary = await _compute_summary()
+        summary = await _compute_summary(current_uid)
 
         # Gather distinct service names seen in DB merged with catalog services
         distinct_services = await db.public_inquiries.distinct("service")
@@ -380,6 +455,63 @@ def make_public_inquiries_router(
             updates["notes"] = _sanitize_multiline(payload.notes, max_len=2000)
 
         await db.public_inquiries.update_one({"id": inquiry_id}, {"$set": updates})
+
+        actor_id = getattr(current, "user_id", "") or ""
+        actor_name = getattr(current, "name", None) or getattr(current, "email", "Staff")
+        actor_role = getattr(current, "role", "staff")
+
+        sys_events: List[str] = []
+        if "assignedTo" in fields_set and updates.get("assignedTo") != existing.get("assignedTo"):
+            if updates.get("assignedTo"):
+                assignee_name = updates.get("assignedToName") or updates["assignedTo"]
+                sys_events.append(f"{actor_name} assigned this enquiry to {assignee_name}")
+                try:
+                    await db.notifications.insert_one({
+                        "id": f"notif_{uuid.uuid4().hex[:12]}",
+                        "recipient_id": updates["assignedTo"],
+                        "title": "Public Enquiry Assigned to You",
+                        "message": f"{actor_name} assigned enquiry ({existing.get('service')} - {existing.get('name')}) to you.",
+                        "notif_type": "public_inquiry",
+                        "link": "/inquiries",
+                        "is_read": False,
+                        "created_at": _now_utc(),
+                    })
+                except Exception:
+                    pass
+            else:
+                sys_events.append(f"{actor_name} cleared the staff assignment")
+
+        if "status" in fields_set and updates.get("status") != existing.get("status"):
+            sys_events.append(f"{actor_name} updated status to {str(updates['status']).replace('_', ' ').title()}")
+
+        if sys_events:
+            sys_now = _now_utc()
+            sys_msg = " • ".join(sys_events)
+            try:
+                await db.inquiry_chats.insert_one({
+                    "id": f"ichat_{uuid.uuid4().hex[:12]}",
+                    "inquiry_id": inquiry_id,
+                    "sender_id": actor_id,
+                    "sender_name": actor_name,
+                    "sender_role": actor_role,
+                    "message": sys_msg,
+                    "is_system": True,
+                    "createdAt": sys_now,
+                })
+                await db.public_inquiries.update_one(
+                    {"id": inquiry_id},
+                    {
+                        "$inc": {"chatCount": 1},
+                        "$set": {
+                            "lastChatAt": sys_now,
+                            "lastChatBy": actor_name,
+                            "lastChatPreview": sys_msg[:140],
+                        },
+                    },
+                )
+            except Exception:
+                pass
+
         updated = await db.public_inquiries.find_one({"id": inquiry_id}, {"_id": 0, "client_ip": 0})
 
         try:
@@ -398,6 +530,104 @@ def make_public_inquiries_router(
         return {
             "success": True,
             "inquiry": _serialize_doc(updated),
+        }
+
+    @router.get("/inquiries/{inquiry_id}/chat")
+    async def get_inquiry_chat(
+        inquiry_id: str,
+        current: Any = Depends(get_current_user),
+    ):
+        """Return full chat thread for an inquiry (accessible to staff & admin oversight)."""
+        _require_staff(current)
+        inq = await db.public_inquiries.find_one({"id": inquiry_id}, {"_id": 0, "id": 1})
+        if not inq:
+            raise HTTPException(status_code=404, detail="Inquiry not found")
+
+        docs = (
+            await db.inquiry_chats.find({"inquiry_id": inquiry_id}, {"_id": 0})
+            .sort([("createdAt", 1), ("_id", 1)])
+            .to_list(length=500)
+        )
+        return [_serialize_doc(d) for d in docs]
+
+    @router.post("/inquiries/{inquiry_id}/chat", status_code=status.HTTP_201_CREATED)
+    async def post_inquiry_chat(
+        inquiry_id: str,
+        payload: InquiryChatMessageCreate,
+        current: Any = Depends(get_current_user),
+    ):
+        """Post a message into the inquiry chat thread."""
+        _require_staff(current)
+        inq = await db.public_inquiries.find_one({"id": inquiry_id}, {"_id": 0})
+        if not inq:
+            raise HTTPException(status_code=404, detail="Inquiry not found")
+
+        now = _now_utc()
+        sender_id = getattr(current, "user_id", "") or ""
+        sender_name = getattr(current, "name", None) or getattr(current, "email", "Staff")
+        sender_role = getattr(current, "role", "staff")
+
+        msg_doc: Dict[str, Any] = {
+            "id": f"ichat_{uuid.uuid4().hex[:12]}",
+            "inquiry_id": inquiry_id,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "sender_role": sender_role,
+            "message": payload.message,
+            "is_system": False,
+            "createdAt": now,
+        }
+        await db.inquiry_chats.insert_one(dict(msg_doc))
+
+        preview = payload.message.replace("\n", " ")[:140]
+        await db.public_inquiries.update_one(
+            {"id": inquiry_id},
+            {
+                "$inc": {"chatCount": 1},
+                "$set": {
+                    "lastChatAt": now,
+                    "lastChatBy": sender_name,
+                    "lastChatPreview": preview,
+                    "updatedAt": now,
+                },
+            },
+        )
+
+        # Notify assigned staff (if someone else sent it) and admin for oversight
+        try:
+            recipients = {"admin"}
+            if inq.get("assignedTo") and inq["assignedTo"] != sender_id:
+                recipients.add(inq["assignedTo"])
+            for rid in recipients:
+                await db.notifications.insert_one({
+                    "id": f"notif_{uuid.uuid4().hex[:12]}",
+                    "recipient_id": rid,
+                    "title": f"Enquiry Chat • {inq.get('name', 'Lead')}",
+                    "message": f"{sender_name}: {preview}",
+                    "notif_type": "public_inquiry_chat",
+                    "link": "/inquiries",
+                    "is_read": False,
+                    "created_at": now,
+                })
+        except Exception:
+            pass
+
+        try:
+            await log_audit_entry(
+                db=db,
+                user=current,
+                module="public_inquiries",
+                action="chat_message",
+                record_id=inquiry_id,
+                old_value=None,
+                new_value={"message_id": msg_doc["id"], "preview": preview},
+            )
+        except Exception:
+            pass
+
+        return {
+            "success": True,
+            "message": _serialize_doc(msg_doc),
         }
 
     @router.post("/inquiries/{inquiry_id}/convert-to-client")
