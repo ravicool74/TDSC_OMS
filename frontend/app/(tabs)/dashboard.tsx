@@ -50,6 +50,7 @@ export default function Dashboard() {
   const router = useRouter();
   const [data, setData] = useState<Summary | null>(null);
   const [sysStats, setSysStats] = useState<SystemStats | null>(null);
+  const [newInquiriesCount, setNewInquiriesCount] = useState<number>(0);
   const [refreshing, setRefreshing] = useState(false);
 
   // Global search state
@@ -60,14 +61,16 @@ export default function Dashboard() {
 
   const load = useCallback(async () => {
     try {
-      const [sum, stats] = await Promise.all([
+      const [sum, stats, inqSum] = await Promise.all([
         api.get<Summary>('/dashboard/summary').catch(() => null),
         api.getSystemStats().catch(() => null),
+        user?.role !== 'customer' ? api.getPublicInquiriesSummary().catch(() => null) : Promise.resolve(null),
       ]);
       if (sum) setData(sum);
       if (stats) setSysStats(stats);
+      if (inqSum && typeof inqSum.newCount === 'number') setNewInquiriesCount(inqSum.newCount);
     } catch {}
-  }, []);
+  }, [user?.role]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -268,6 +271,16 @@ export default function Dashboard() {
                 <Text style={styles.statLabel}>Leave Req.</Text>
               </Pressable>
             )}
+
+            {user?.role !== 'customer' && (
+              <Pressable style={styles.statCard} onPress={() => router.push('/inquiries' as any)} testID="stat-public-inquiries">
+                <View style={[styles.statIcon, { backgroundColor: '#E0F2FE' }]}>
+                  <Ionicons name="globe-outline" size={20} color="#0284C7" />
+                </View>
+                <Text style={styles.statValue}>{newInquiriesCount}</Text>
+                <Text style={styles.statLabel}>New Inquiries</Text>
+              </Pressable>
+            )}
           </View>
         </View>
         )}
@@ -304,6 +317,7 @@ export default function Dashboard() {
           const allActions = [
             canWrite(user, 'business', 'customers') && { icon: 'person-add', label: 'Add Customer', onPress: () => router.push('/customers/new' as any), testID: 'qa-customer' },
             canView(user, 'business', 'customers') && { icon: 'search', label: 'Search Customer', onPress: () => router.push('/customers' as any), testID: 'qa-search-customer' },
+            user?.role !== 'customer' && { icon: 'globe-outline', label: newInquiriesCount > 0 ? `Public Inquiries (${newInquiriesCount})` : 'Public Inquiries', onPress: () => router.push('/inquiries' as any), testID: 'qa-public-inquiries' },
             canWrite(user, 'task', 'task_followup') && { icon: 'add-circle', label: 'New Task', onPress: () => router.push('/tasks/new' as any), testID: 'qa-task' },
             (canWrite(user, 'business', 'accounts') || canWrite(user, 'more', 'operations_services', 'accounting')) && { icon: 'receipt', label: 'Sale Invoice', onPress: () => router.push('/accounting/invoices/new' as any), testID: 'qa-invoice' },
             canView(user, 'more', 'operations_services', 'gps_tracking') && { icon: 'navigate', label: 'Field GPS', onPress: () => router.push('/gps/tracking' as any), testID: 'qa-gps' },

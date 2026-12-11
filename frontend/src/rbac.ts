@@ -85,6 +85,7 @@ export const FOUR_MENU_STRUCTURE = {
         section_title: 'Operations & Services',
         items: [
           { key: 'customers', title: 'Contractors & Customers Database', icon: 'people', route: '/customers', description: 'Client master and KYC' },
+          { key: 'public_inquiries', title: 'Public Inquiries', icon: 'globe-outline', route: '/inquiries', description: 'Website leads & public service inquiries' },
           { key: 'accounting', title: 'Accounting & Invoices', icon: 'wallet', route: '/accounting/menu', description: 'Invoices, vouchers, payments' },
           { key: 'reports', title: 'Financial & Accounting Reports', icon: 'bar-chart', route: '/accounting/reports', description: 'GSTR and financial ledger' },
           { key: 'services', title: 'Service Master & Workflows', icon: 'construct', route: '/services', description: 'Service catalog and stages' },
@@ -137,6 +138,7 @@ export const SYSTEM_MENUS: SystemMenuItem[] = [
 
   // Operations & Services
   { id: 'customers', title: 'Contractors & Customers Database', category: 'Operations', route: '/customers', icon: 'people', description: 'Contractors, DSC holders, and client accounts' },
+  { id: 'public_inquiries', title: 'Public Inquiries (Website Leads)', category: 'Operations', route: '/inquiries', icon: 'globe-outline', description: 'Manage inquiries submitted from public website forms' },
   { id: 'tasks', title: 'Task Management & Operations', category: 'Operations', route: '/(tabs)/tasks', icon: 'checkmark-done', description: 'Client workflow tasks, stages, execution' },
   { id: 'services', title: 'Service Master & Workflows', category: 'Operations', route: '/services', icon: 'construct', description: 'Service definitions, rate card, workflow stages' },
   { id: 'tenders', title: 'Tender Management', category: 'Operations', route: '/tenders', icon: 'document-text', description: 'Live tenders, bidding documents, deadlines' },
@@ -231,6 +233,7 @@ export function findMatrixItem(matrix: any, target: string, subKey?: string, nes
   const ops = matrix.more?.operations_services;
   if (ops) {
     if (cleanTarget === 'customers' && ops.customers) return ops.customers;
+    if (cleanTarget === 'public_inquiries' && ops.public_inquiries) return ops.public_inquiries;
     if ((cleanTarget === 'accounting' || cleanTarget === 'sales' || cleanTarget === 'accounts' || cleanTarget === 'invoices') && ops.accounting) return ops.accounting;
     if ((cleanTarget === 'reports' || cleanTarget === 'accounting_reports') && ops.reports) return ops.reports;
     if (cleanTarget === 'services' && ops.services) return ops.services;

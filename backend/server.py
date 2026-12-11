@@ -59,6 +59,7 @@ from service_request_routes import make_service_request_router, ensure_customer_
 from customer_portal_core import init_customer_portal_indexes
 from district_routes import make_district_router
 from expense_approval_routes import make_expense_approval_router
+from public_inquiries_routes import make_public_inquiries_router
 
 
 ROOT_DIR = Path(__file__).parent
@@ -7898,6 +7899,10 @@ async def startup():
             await db.estimates.create_index("id", unique=True)
             await db.proforma_invoices.create_index("id", unique=True)
             await db.delivery_challans.create_index("id", unique=True)
+            await db.public_inquiries.create_index("id", unique=True)
+            await db.public_inquiries.create_index("status")
+            await db.public_inquiries.create_index("service")
+            await db.public_inquiries.create_index([("createdAt", -1)])
             await init_customer_portal_indexes(db)
         except Exception as _ie:
             logger.warning(f"Indexes init: {_ie}")
@@ -7951,6 +7956,7 @@ api_router.include_router(make_task_chat_router(db, get_current_user, require_ad
 api_router.include_router(make_service_workflow_router(db, get_current_user, require_admin))
 api_router.include_router(make_district_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_expense_approval_router(db, get_current_user, require_admin, log_audit_entry))
+api_router.include_router(make_public_inquiries_router(db, get_current_user, log_audit_entry, customer_model_cls=Customer, duplicate_customer_finder=_find_customer_duplicate, customer_account_ensurer=ensure_customer_account))
 app.include_router(make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, LOCAL_STORAGE_DIR, storage_service=storage_service, sync_db_getter=get_sync_db))
 app.include_router(api_router)
 app.add_middleware(
@@ -7999,6 +8005,7 @@ async def activity_tracking_middleware(request: Request, call_next):
         skip_prefixes = (
             "/api/health",
             "/api/auth/",
+            "/api/public/",
             "/api/notifications",
             "/api/user-activity",
             "/api/audit-logs",

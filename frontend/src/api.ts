@@ -1021,6 +1021,36 @@ export const api = {
   reassignServiceRequest: async (requestId: string, data: { new_employee_id: string; reason: string }) => {
     return request<any>(`/service-requests/${requestId}/reassign`, { method: 'POST', body: JSON.stringify(data) });
   },
+
+  // Public Website Inquiries (Leads)
+  getPublicInquiriesSummary: async () => {
+    return request<PublicInquiriesSummary>('/inquiries/summary');
+  },
+  getPublicInquiries: async (params?: { status?: string; service?: string; search?: string; page?: number; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.status && params.status !== 'all') sp.append('status', params.status);
+    if (params?.service && params.service !== 'all') sp.append('service', params.service);
+    if (params?.search?.trim()) sp.append('search', params.search.trim());
+    if (params?.page) sp.append('page', String(params.page));
+    if (params?.limit) sp.append('limit', String(params.limit));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return request<PublicInquiriesResponse>(`/inquiries${qs}`);
+  },
+  updatePublicInquiry: async (
+    inquiryId: string,
+    data: { status?: InquiryStatus; assignedTo?: string | null; follow_up_notes?: string; notes?: string }
+  ) => {
+    return request<{ success: boolean; inquiry: PublicInquiry }>(`/inquiries/${inquiryId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  },
+  convertInquiryToClient: async (inquiryId: string) => {
+    return request<{ success: boolean; alreadyExisting?: boolean; alreadyConverted?: boolean; customer: any; inquiry: PublicInquiry }>(
+      `/inquiries/${inquiryId}/convert-to-client`,
+      { method: 'POST', body: JSON.stringify({}) }
+    );
+  },
 };
 
 export const captureSelfie = async (): Promise<{ uri: string; name: string; type: string } | null> => {
@@ -1087,4 +1117,45 @@ export interface AppUser {
   numeric_user_id?: string | null;
   customer_id?: string | null;
   must_change_password?: boolean;
+}
+
+export type InquiryStatus = 'new' | 'contacted' | 'in_progress' | 'converted' | 'closed';
+
+export interface PublicInquiry {
+  id: string;
+  service: string;
+  name: string;
+  phone: string;
+  email: string;
+  firm?: string | null;
+  notes?: string | null;
+  follow_up_notes?: string | null;
+  status: InquiryStatus;
+  assignedTo?: string | null;
+  assignedToName?: string | null;
+  source?: string;
+  converted_customer_id?: string | null;
+  converted_customer_code?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicInquiriesSummary {
+  total: number;
+  newCount: number;
+  contactedCount?: number;
+  inProgressOnlyCount?: number;
+  inProgressCount: number;
+  convertedCount: number;
+  closedCount?: number;
+}
+
+export interface PublicInquiriesResponse {
+  items: PublicInquiry[];
+  total: number;
+  page: number;
+  limit: number;
+  pages: number;
+  summary: PublicInquiriesSummary;
+  services: string[];
 }

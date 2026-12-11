@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { View, Text, StyleSheet, Pressable, ScrollView, Image, Alert, Platform, ActivityIndicator, Modal, KeyboardAvoidingView } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { colors, spacing, radius, font, roleColor } from '@/src/theme';
 import { useAuth } from '@/src/AuthContext';
 import { Avatar, PrimaryButton, SecondaryButton } from '@/src/ui';
@@ -17,6 +17,23 @@ export default function MoreScreen() {
   const { user, logout, deleteAccount } = useAuth();
   const router = useRouter();
   const { checkForUpdates, isChecking } = useAppUpdate();
+  const [newInquiriesCount, setNewInquiriesCount] = useState(0);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!user || user.role === 'customer') return;
+      let active = true;
+      api
+        .getPublicInquiriesSummary()
+        .then((res) => {
+          if (active && typeof res?.newCount === 'number') setNewInquiriesCount(res.newCount);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, [user])
+  );
 
   // Change Password state
   const [showChangePwdModal, setShowChangePwdModal] = useState(false);
@@ -77,8 +94,10 @@ export default function MoreScreen() {
     ]);
   };
 
+  const isStaff = !!user && user.role !== 'customer';
   const operationalRows = [
     { key: 'customers', id: 'customers', icon: 'people', label: 'Contractors & Customers Database', route: '/customers', color: '#0A5CFF', testID: 'row-contractors' },
+    { key: 'public_inquiries', id: 'public_inquiries', icon: 'globe-outline', label: 'Public Inquiries', route: '/inquiries', color: '#0284C7', testID: 'row-public-inquiries', badgeCount: newInquiriesCount },
     { key: 'accounting', id: 'sales_invoices', icon: 'wallet', label: 'Accounting & Invoices', route: '/accounting/menu', color: colors.success, testID: 'row-accounting' },
     { key: 'old_accounting', id: 'sales_invoices', icon: 'time', label: 'Old Accounting & Billing Section', route: '/accounting/menu?tab=old', color: '#7C3AED', testID: 'row-old-accounting' },
     { key: 'reports', id: 'accounting_reports', icon: 'bar-chart', label: 'Financial & Accounting Reports', route: '/accounting/reports', color: '#2563EB', testID: 'row-reports' },
@@ -90,7 +109,17 @@ export default function MoreScreen() {
     { key: 'tenders', id: 'tenders', icon: 'document-text', label: 'Tender Management', route: '/tenders', color: colors.error, testID: 'row-tenders' },
     { key: 'tender_calling', id: 'tender_calling', icon: 'call', label: 'Tender Calling & Follow-up', route: '/tenders?tab=calling', color: '#ea580c', testID: 'row-tender-calling' },
     { key: 'simple_accounts', id: 'cash_bank', icon: 'cash', label: 'Simple Accounts', route: '/(tabs)/business', color: colors.brandSecondary, testID: 'row-accounts' },
-  ].filter(r => canView(user, 'more', 'operations_services', r.key) || isMenuAllowed(user, r.id));
+  ].filter(r => {
+    if (r.key === 'public_inquiries') {
+      return isStaff && (
+        canView(user, 'more', 'operations_services', 'public_inquiries') ||
+        canView(user, 'more', 'operations_services', 'customers') ||
+        isMenuAllowed(user, 'public_inquiries') ||
+        ['admin', 'super_admin', 'manager', 'branch_manager', 'assistant_branch_manager'].includes(user?.role || '')
+      );
+    }
+    return canView(user, 'more', 'operations_services', r.key) || isMenuAllowed(user, r.id);
+  });
 
   const hrRows = [
     { key: 'employees', id: 'employees', icon: 'people', label: 'Employees Directory', route: '/employees', color: colors.brandPrimary, testID: 'row-employees' },
@@ -169,6 +198,11 @@ export default function MoreScreen() {
                   <Ionicons name={r.icon as any} size={20} color={r.color} />
                 </View>
                 <Text style={styles.rowLabel}>{r.label}</Text>
+                {(r as any).badgeCount > 0 && (
+                  <View style={styles.countBadge} testID="badge-public-inquiries-new">
+                    <Text style={styles.countBadgeText}>{(r as any).badgeCount} New</Text>
+                  </View>
+                )}
                 <Ionicons name="chevron-forward" size={18} color={colors.muted} />
               </Pressable>
             ))}
@@ -184,6 +218,11 @@ export default function MoreScreen() {
                   <Ionicons name={r.icon as any} size={20} color={r.color} />
                 </View>
                 <Text style={styles.rowLabel}>{r.label}</Text>
+                {(r as any).badgeCount > 0 && (
+                  <View style={styles.countBadge} testID="badge-public-inquiries-new">
+                    <Text style={styles.countBadgeText}>{(r as any).badgeCount} New</Text>
+                  </View>
+                )}
                 <Ionicons name="chevron-forward" size={18} color={colors.muted} />
               </Pressable>
             ))}
@@ -199,6 +238,11 @@ export default function MoreScreen() {
                   <Ionicons name={r.icon as any} size={20} color={r.color} />
                 </View>
                 <Text style={styles.rowLabel}>{r.label}</Text>
+                {(r as any).badgeCount > 0 && (
+                  <View style={styles.countBadge} testID="badge-public-inquiries-new">
+                    <Text style={styles.countBadgeText}>{(r as any).badgeCount} New</Text>
+                  </View>
+                )}
                 <Ionicons name="chevron-forward" size={18} color={colors.muted} />
               </Pressable>
             ))}
@@ -341,6 +385,8 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.md, borderTopWidth: 1, borderTopColor: colors.divider },
   rowIcon: { width: 36, height: 36, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
   rowLabel: { flex: 1, fontSize: font.lg, color: colors.onSurface, fontWeight: '600' },
+  countBadge: { backgroundColor: '#DC2626', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 },
+  countBadgeText: { color: '#FFFFFF', fontSize: 11, fontWeight: '800' },
   muted: { color: colors.muted, fontSize: font.sm, marginTop: 2 },
   logout: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: spacing.lg, marginTop: spacing.xl, padding: spacing.lg, borderRadius: radius.md, backgroundColor: colors.error + '10', borderWidth: 1, borderColor: colors.error + '30' },
   logoutText: { color: colors.error, fontWeight: '700', fontSize: font.lg },

@@ -99,6 +99,7 @@ FOUR_MENU_STRUCTURE = {
                 "section_title": "Operations & Services",
                 "items": [
                     {"key": "customers", "title": "Contractors & Customers Database", "icon": "people", "route": "/customers"},
+                    {"key": "public_inquiries", "title": "Public Inquiries", "icon": "globe-outline", "route": "/inquiries"},
                     {"key": "accounting", "title": "Accounting & Invoices", "icon": "wallet", "route": "/accounting/menu"},
                     {"key": "reports", "title": "Financial & Accounting Reports", "icon": "bar-chart", "route": "/accounting/reports"},
                     {"key": "services", "title": "Service Master & Workflows", "icon": "construct", "route": "/services"},
@@ -181,6 +182,7 @@ def build_role_menu_matrix(role_id: str) -> dict:
         "more": {
             "operations_services": {
                 "customers": make_menu_item(is_super or is_manager or is_accountant or is_deo or is_field, is_super or is_manager or is_deo),
+                "public_inquiries": make_menu_item(is_super or is_manager or is_accountant or is_deo, is_super or is_manager or is_deo),
                 "accounting": make_menu_item(is_super or is_manager or is_accountant, is_super or is_manager or is_accountant),
                 "reports": make_menu_item(is_super or is_manager or is_accountant, is_super or is_accountant),
                 "services": make_menu_item(is_super or is_manager or is_deo, is_super),
@@ -283,6 +285,9 @@ def derive_permissions_and_menus_from_matrix(matrix: dict) -> tuple:
             if k == "customers":
                 allowed_menus.append("customers")
                 add_perm("customers", acts)
+            elif k == "public_inquiries":
+                allowed_menus.append("public_inquiries")
+                add_perm("public_inquiries", acts)
             elif k == "accounts":
                 allowed_menus.extend([
                     "sales_invoices", "payments_in", "sale_returns", "estimates",
@@ -314,6 +319,9 @@ def derive_permissions_and_menus_from_matrix(matrix: dict) -> tuple:
             if k == "customers":
                 allowed_menus.append("customers")
                 add_perm("customers", acts)
+            elif k == "public_inquiries":
+                allowed_menus.append("public_inquiries")
+                add_perm("public_inquiries", acts)
             elif k == "accounting":
                 allowed_menus.extend([
                     "sales_invoices", "payments_in", "sale_returns", "estimates",
