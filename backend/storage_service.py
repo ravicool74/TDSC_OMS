@@ -62,7 +62,12 @@ SENSITIVE_PATH_MARKERS = ("customer_docs/", "user_docs/", "aadhaar", "adhar", "p
 
 def _clean_env(name: str, default: str = "") -> str:
     val = os.environ.get(name, default)
-    return re.sub(r"[\x00-\x1f\x7f]", "", str(val or "")).strip()
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", str(val or "")).strip()
+    if (len(cleaned) >= 2) and ((cleaned[0] == '"' and cleaned[-1] == '"') or (cleaned[0] == "'" and cleaned[-1] == "'")):
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.startswith(":-"):
+        cleaned = cleaned[2:].strip()
+    return cleaned
 
 
 def sanitize_filename(filename: Optional[str], fallback: str = "file.bin") -> str:
@@ -132,6 +137,12 @@ class StorageConfig:
         configured_mode = _clean_env("OBJECT_STORAGE_BACKEND", "auto").lower()
         provider = _clean_env("OBJECT_STORAGE_PROVIDER", "r2").lower()
         endpoint_url = _clean_env("OBJECT_STORAGE_ENDPOINT_URL") or None
+        if endpoint_url and ".r2.cloudflarestorage.com/" in endpoint_url:
+            # Strip accidental /<bucket> suffix if user copied bucket-level R2 S3 API URL
+            from urllib.parse import urlparse
+            u = urlparse(endpoint_url)
+            if u.scheme and u.netloc:
+                endpoint_url = f"{u.scheme}://{u.netloc}"
         region = _clean_env("OBJECT_STORAGE_REGION", "auto" if provider == "r2" else "ap-south-1")
         bucket = _clean_env("OBJECT_STORAGE_BUCKET")
         access_key_id = _clean_env("OBJECT_STORAGE_ACCESS_KEY_ID")
@@ -460,6 +471,7 @@ class ObjectStorageService:
 
     def status_summary(self) -> Dict[str, Any]:
         """Return safe non-secret storage telemetry (never returns keys/secrets)."""
+        from urllib.parse import urlparse
         cfg = self.cfg
         return {
             "backend_mode": cfg.backend_mode,
@@ -468,8 +480,11 @@ class ObjectStorageService:
             "bucket": cfg.bucket or "(not configured)",
             "region": cfg.region,
             "endpoint_configured": bool(cfg.endpoint_url),
+            "endpoint_host": urlparse(cfg.endpoint_url).netloc if cfg.endpoint_url else None,
             "key_prefix": cfg.key_prefix,
             "signed_url_ttl_seconds": cfg.signed_url_ttl,
             "sensitive_url_ttl_seconds": cfg.sensitive_url_ttl,
             "credentials_present": bool(cfg.access_key_id and cfg.secret_access_key),
+            "access_key_len": len(cfg.access_key_id),
+            "secret_key_len": len(cfg.secret_access_key),
         }
