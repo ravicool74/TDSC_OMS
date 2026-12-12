@@ -5,12 +5,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter, usePathname } from 'expo-router';
 import { colors, spacing, radius, font } from './theme';
 import { useAuth } from './AuthContext';
+import { canDocAction } from './rbac';
 
 interface CustomerLayoutProps {
   title?: string;
   subtitle?: string;
   children: React.ReactNode;
-  activeTab?: 'dashboard' | 'profile' | 'tenders' | 'services' | 'requests' | 'new';
+  activeTab?: 'dashboard' | 'profile' | 'documents' | 'tenders' | 'services' | 'requests' | 'new';
   rightAction?: React.ReactNode;
 }
 
@@ -28,9 +29,11 @@ export const CustomerLayout: React.FC<CustomerLayoutProps> = ({
   const { width } = useWindowDimensions();
   const isDesktop = width >= 768;
 
+  const canViewOwnDocs = canDocAction(user, 'customer_documents', 'view');
   const navItems = [
     { key: 'dashboard', label: 'Dashboard', icon: 'grid-outline', route: '/customer/dashboard' },
     { key: 'profile', label: 'My Profile', icon: 'person-outline', route: '/customer/profile' },
+    ...(canViewOwnDocs ? [{ key: 'documents', label: 'My Documents', icon: 'folder-open-outline', route: '/customer/documents' }] : []),
     { key: 'tenders', label: 'My Tender', icon: 'document-text-outline', route: '/customer/tenders' },
     { key: 'services', label: 'Services Catalogue', icon: 'construct-outline', route: '/customer/services' },
     { key: 'requests', label: 'My Requests', icon: 'clipboard-outline', route: '/customer/requests' },

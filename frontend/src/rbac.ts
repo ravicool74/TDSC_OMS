@@ -88,6 +88,7 @@ export const FOUR_MENU_STRUCTURE = {
           { key: 'public_inquiries', title: 'Public Inquiries', icon: 'globe-outline', route: '/inquiries', description: 'Website leads & public service inquiries' },
           { key: 'accounting', title: 'Accounting & Invoices', icon: 'wallet', route: '/accounting/menu', description: 'Invoices, vouchers, payments' },
           { key: 'reports', title: 'Financial & Accounting Reports', icon: 'bar-chart', route: '/accounting/reports', description: 'GSTR and financial ledger' },
+          { key: 'customer_requests', title: 'Service Request by Customer (Queue)', icon: 'clipboard', route: '/tasks/service-requests', description: 'Customer service requests and files' },
           { key: 'services', title: 'Service Master & Workflows', icon: 'construct', route: '/services', description: 'Service catalog and stages' },
           { key: 'expiry_alerts', title: 'Document & DSC Expiry Alerts', icon: 'alert-circle', route: '/customers/expiry-alerts', description: 'Validity tracking' },
           { key: 'gps_tracking', title: 'Field Staff GPS Tracking', icon: 'navigate', route: '/gps/tracking', description: 'Live location routes' },
@@ -118,6 +119,13 @@ export const FOUR_MENU_STRUCTURE = {
           { key: 'audit_logs', title: 'Security Audit Trail', icon: 'finger-print', route: '/admin/audit-logs', description: 'Security event logs' },
           { key: 'user_activity', title: 'User Activity', icon: 'pulse', route: '/admin/user-activity', description: 'Daily user activity audit logs (Admin only)' },
           { key: 'settings', title: 'System Settings & Backup', icon: 'settings', route: '/admin/settings', description: 'System setup and DB' },
+        ],
+      },
+      {
+        section_key: 'customer_portal',
+        section_title: 'Customer / Contractor Portal',
+        items: [
+          { key: 'customer_documents', title: 'Customer My Documents', icon: 'folder-open', route: '/customer/documents', description: 'Customer self-uploaded files (View, Add, Edit, Delete)' },
         ],
       },
     ],
@@ -256,6 +264,13 @@ export function findMatrixItem(matrix: any, target: string, subKey?: string, nes
     if (hr[cleanTarget]) return hr[cleanTarget];
   }
 
+  // 7b. Search more.customer_portal
+  const cp = matrix.more?.customer_portal;
+  if (cp) {
+    if ((cleanTarget === 'customer_documents' || cleanTarget === 'my_documents') && cp.customer_documents) return cp.customer_documents;
+    if (cp[cleanTarget]) return cp[cleanTarget];
+  }
+
   // 8. Search more.enterprise_administration
   const admin = matrix.more?.enterprise_administration;
   if (admin) {
@@ -352,8 +367,8 @@ export function canWrite(user: AppUser | null | undefined, menuType: string, sub
     }
   }
 
-  // Check user.permissions
-  if (user.permissions && typeof user.permissions === 'object') {
+  // Check user.permissions ONLY if no explicit matrix was attached (or for non-matrix modules)
+  if (!matrix && user.permissions && typeof user.permissions === 'object') {
     const modPerms = user.permissions[target] || user.permissions[menuType];
     if (Array.isArray(modPerms)) {
       if (modPerms.some((a: string) => ['write', 'edit', 'add', 'delete'].includes(a))) {
@@ -362,7 +377,7 @@ export function canWrite(user: AppUser | null | undefined, menuType: string, sub
     }
   }
 
-  if (user.role === 'admin' || user.role === 'manager' || user.role === 'branch_manager') return true;
+  if (user.role === 'admin' || user.role_id === 'admin') return true;
   return false;
 }
 
@@ -378,8 +393,7 @@ export function canAction(
   p4?: string
 ): boolean {
   if (!user) return false;
-  if (user.role === 'super_admin' || user.role_id === 'super_admin') return true;
-  if (user.role === 'admin' && (!user.app_menu_matrix || Object.keys(user.app_menu_matrix).length === 0)) return true;
+  if (user.role === 'super_admin' || user.role_id === 'super_admin' || user.role === 'admin' || user.role_id === 'admin') return true;
 
   // Resolve target, subKey, and action flexibly
   let target = p1;
@@ -406,34 +420,103 @@ export function canAction(
     action = p3 || 'view';
   }
 
-  // 1. Check user.permissions
+  // 1. Check matrix FIRST (so custom User Matrix strictly governs staff roles)
+  const matrix = user.app_menu_matrix;
+  if (matrix) {
+    const item = findMatrixItem(matrix, p1, subKey || p2, nestedKey);
+    if (item && typeof item === 'object') {
+      if (typeof item[action] === 'boolean') return item[action];
+      if (Array.isArray(item.actions) && item.actions.includes(action)) return true;
+      if (action === 'view' || action === 'search') return !!(item.view || item.search);
+      if (action === 'download' || action === 'print') return !!(item.view || item.download || item.export);
+      if (['add', 'edit', 'delete'].includes(action) && typeof item.write === 'boolean' && (!Array.isArray(item.actions) || item.actions.length === 0)) return !!item.write;
+      return false;
+    }
+  }
+
+  // 2. Fallback to user.permissions
   if (user.permissions && typeof user.permissions === 'object') {
     const modPerms = user.permissions[target] || user.permissions[p1];
     if (Array.isArray(modPerms)) {
       if (modPerms.includes(action)) return true;
       if (['add', 'edit', 'delete'].includes(action) && modPerms.includes('write')) return true;
-      if (['share', 'export', 'download', 'print'].includes(action) && (modPerms.includes('export') || modPerms.includes('share') || modPerms.includes('write'))) return true;
+      if (['share', 'export', 'download', 'print'].includes(action) && (modPerms.includes('export') || modPerms.includes('share') || modPerms.includes('view'))) return true;
     }
   }
 
-  // 2. Check matrix
+  return false;
+}
+
+/**
+ * Granular RBAC check matching backend `has_effective_matrix_permission`:
+ * - Super Admin & Admin bypass User Matrix (Rule 1).
+ * - Non-admin staff strictly follow User Matrix for `customers` and `service_request_docs`.
+ * - Customers follow `customer_documents` Role Matrix.
+ */
+export function canDocAction(
+  user: AppUser | null | undefined,
+  moduleKey: 'customers' | 'customer_documents' | 'service_request_docs',
+  action: 'view' | 'add' | 'edit' | 'delete' | 'download' = 'view'
+): boolean {
+  if (!user) return false;
+  if (user.role === 'super_admin' || user.role_id === 'super_admin' || user.role === 'admin' || user.role_id === 'admin') {
+    return true;
+  }
+
+  const evalItem = (item: any, act: string): boolean => {
+    if (!item || typeof item !== 'object') return false;
+    const actions: string[] = Array.isArray(item.actions) ? item.actions : [];
+    if (act === 'view') return !!(item.view || item.search || actions.includes('view'));
+    if (act === 'download') return !!(item.view || item.download || item.export || actions.includes('view') || actions.includes('download') || actions.includes('export'));
+    if (typeof item[act] === 'boolean') return item[act];
+    if (actions.includes(act)) return true;
+    return false;
+  };
+
   const matrix = user.app_menu_matrix;
-  if (matrix) {
-    const item = findMatrixItem(matrix, p1, subKey || p2, nestedKey);
-    if (item) {
-      if (typeof item[action] === 'boolean') return item[action];
-      if (Array.isArray(item.actions) && item.actions.includes(action)) return true;
-      if (action === 'view' || action === 'search') return !!item.view;
-      if (['add', 'edit', 'delete', 'share', 'export'].includes(action) && !!item.write) return true;
+  const perms = user.permissions;
+
+  if (moduleKey === 'customers') {
+    if (user.role === 'customer') return false;
+    const bizCust = matrix?.business?.customers;
+    const moreCust = matrix?.more?.operations_services?.customers;
+    if (bizCust && typeof bizCust === 'object') return evalItem(bizCust, action);
+    if (moreCust && typeof moreCust === 'object') return evalItem(moreCust, action);
+    const modPerms = perms?.customers;
+    if (Array.isArray(modPerms)) {
+      if (action === 'download') return modPerms.some((a) => ['view', 'download', 'export'].includes(a));
+      return modPerms.includes(action) || (['add', 'edit', 'delete'].includes(action) && modPerms.includes('write'));
     }
+    return false;
   }
 
-  // 3. Fallbacks
-  if (user.role === 'admin') return true;
-  if (user.role === 'manager' || user.role === 'branch_manager') {
-    if (['view', 'search', 'edit', 'add'].includes(action)) return true;
+  if (moduleKey === 'customer_documents') {
+    const cpItem = matrix?.more?.customer_portal?.customer_documents;
+    if (cpItem && typeof cpItem === 'object') return evalItem(cpItem, action);
+    const modPerms = perms?.customer_documents;
+    if (Array.isArray(modPerms)) {
+      if (action === 'download') return modPerms.some((a) => ['view', 'download', 'export'].includes(a));
+      return modPerms.includes(action) || (['add', 'edit', 'delete'].includes(action) && modPerms.includes('write'));
+    }
+    return false;
   }
-  if (action === 'view' || action === 'search') return true;
+
+  if (moduleKey === 'service_request_docs') {
+    if (user.role === 'customer') return false;
+    const taskItem = matrix?.task?.task_followup;
+    const reqItem = matrix?.more?.operations_services?.customer_requests;
+    let checked = false;
+    for (const it of [taskItem, reqItem]) {
+      if (it && typeof it === 'object') {
+        checked = true;
+        if (evalItem(it, 'view') || evalItem(it, 'edit')) return true;
+      }
+    }
+    if (checked) return false;
+    const modPerms = perms?.tasks;
+    return Array.isArray(modPerms) && modPerms.some((a) => ['view', 'edit', 'write'].includes(a));
+  }
+
   return false;
 }
 

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, 
 from fastapi.responses import Response, FileResponse, RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
+from role_routes import has_effective_matrix_permission, is_admin_or_super
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 
@@ -215,7 +216,7 @@ async def seed_master_services(db):
             }
             await db.service_catalogue.insert_one(doc)
 
-def make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit, uploads_dir: Path, storage_service=None, sync_db_getter=None):
+def make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit, uploads_dir: Path, storage_service=None, sync_db_getter=None, enrich_user_fn=None):
     router = APIRouter(prefix="", tags=["Customer Portal & Service Request Management"])
 
     # Middleware helper to get customer context
@@ -357,12 +358,17 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
     @router.get("/api/customer-portal/stats")
     async def get_customer_stats(ctx: dict = Depends(get_current_customer)):
         cust = ctx["customer"]
+        u = ctx["user"]
         cid = cust["id"]
         total_reqs = await db.service_requests.count_documents({"customer_id": cid})
         in_progress = await db.service_requests.count_documents({"customer_id": cid, "status": {"$in": [STATUS_SUBMITTED, STATUS_ASSIGNED, STATUS_IN_PROGRESS, STATUS_UNDER_REVIEW]}})
         completed = await db.service_requests.count_documents({"customer_id": cid, "status": STATUS_COMPLETED})
         waiting_customer = await db.service_requests.count_documents({"customer_id": cid, "status": STATUS_WAITING_FOR_CUSTOMER})
         total_tenders = await db.tenders.count_documents({"status": {"$in": ["open", "published"]}})
+        own_docs_count = sum(
+            1 for d in (cust.get("documents") or [])
+            if d.get("visibility") == "customer_owned" and d.get("uploaded_by_id") == u.user_id
+        )
 
         return {
             "total_requests": total_reqs,
@@ -370,7 +376,264 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
             "completed_requests": completed,
             "waiting_customer_requests": waiting_customer,
             "published_tenders": total_tenders,
+            "my_documents": own_docs_count,
         }
+
+    # =========================================================================
+    # 2B. CUSTOMER PORTAL MY DOCUMENTS (customer_owned only; Role Matrix RBAC)
+    # =========================================================================
+
+    def _require_cust_doc_action(user_obj: Any, action: str):
+        if not has_effective_matrix_permission(user_obj, "customer_documents", action):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Customer Role Matrix permission '{action}' required for My Documents",
+            )
+
+    @router.get("/api/customer-portal/documents")
+    async def list_customer_own_documents(ctx: dict = Depends(get_current_customer)):
+        u = ctx["user"]
+        cust = ctx["customer"]
+        _require_cust_doc_action(u, "view")
+        # Strict Rule 2, 4, 6: Only return customer_owned files uploaded by this customer
+        own_docs = [
+            d for d in (cust.get("documents") or [])
+            if d.get("visibility") == "customer_owned" and d.get("uploaded_by_id") == u.user_id
+        ]
+        return {"items": own_docs, "total": len(own_docs)}
+
+    @router.post("/api/customer-portal/documents")
+    async def upload_customer_own_document(
+        file: UploadFile = File(...),
+        category: str = Form("Other"),
+        doc_type: str = Form("general"),
+        document_no: Optional[str] = Form(None),
+        issue_date: Optional[str] = Form(None),
+        expiry_date: Optional[str] = Form(None),
+        remarks: Optional[str] = Form(None),
+        description: Optional[str] = Form(None),
+        ctx: dict = Depends(get_current_customer),
+    ):
+        u = ctx["user"]
+        cust = ctx["customer"]
+        _require_cust_doc_action(u, "add")
+
+        content = await file.read()
+        safe_name, _ = validate_upload_bytes(
+            file.filename,
+            content,
+            10 * 1024 * 1024,
+            [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".xls", ".xlsx", ".csv"],
+        )
+        doc_id = f"cdoc_{uuid.uuid4().hex[:10]}"
+        ct = guess_content_type(safe_name, file.content_type)
+
+        if storage_service is not None:
+            storage_key = storage_service.build_key("customer_docs", cust["id"], safe_name, item_id=doc_id)
+            meta = await run_in_threadpool(
+                storage_service.put_bytes,
+                storage_key,
+                content,
+                ct,
+                "customer",
+                cust["id"],
+                file.filename or safe_name,
+                u.user_id,
+                "sensitive_kyc",
+            )
+            file_path = meta["storage_key"]
+        else:
+            target_dir = uploads_dir / "customer_docs" / cust["id"]
+            target_dir.mkdir(parents=True, exist_ok=True)
+            file_path = str(target_dir / f"{doc_id}_{safe_name}")
+            with open(file_path, "wb") as f:
+                f.write(content)
+            meta = {}
+
+        doc_entry = {
+            "id": doc_id,
+            "name": file.filename or safe_name,
+            "category": category,
+            "doc_type": doc_type,
+            "document_no": document_no,
+            "document_date": issue_date,
+            "issue_date": issue_date,
+            "expiry_date": expiry_date if doc_type == "validity" else None,
+            "remarks": remarks,
+            "description": description or (file.filename or safe_name),
+            "size": len(content),
+            "size_mb": round(len(content) / (1024 * 1024), 2),
+            "content_type": ct,
+            "file_path": file_path,
+            "uploaded_by_id": u.user_id,
+            "uploaded_by_role": "customer",
+            "visibility": "customer_owned",
+            "uploaded_at": now_utc(),
+            **meta,
+        }
+        await db.customers.update_one({"id": cust["id"]}, {"$push": {"documents": doc_entry}})
+        await log_audit(db, u, "customer_portal_documents", "upload", cust["id"], None, {"doc_id": doc_id, "name": file.filename})
+        return {"ok": True, "document": doc_entry}
+
+    @router.put("/api/customer-portal/documents/{doc_id}")
+    @router.patch("/api/customer-portal/documents/{doc_id}")
+    async def update_customer_own_document(
+        doc_id: str,
+        file: Optional[UploadFile] = File(None),
+        category: Optional[str] = Form(None),
+        doc_type: Optional[str] = Form(None),
+        document_no: Optional[str] = Form(None),
+        issue_date: Optional[str] = Form(None),
+        expiry_date: Optional[str] = Form(None),
+        remarks: Optional[str] = Form(None),
+        description: Optional[str] = Form(None),
+        ctx: dict = Depends(get_current_customer),
+    ):
+        u = ctx["user"]
+        cust = ctx["customer"]
+        _require_cust_doc_action(u, "edit")
+
+        docs = cust.get("documents", [])
+        target = next((d for d in docs if d.get("id") == doc_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if target.get("visibility") != "customer_owned" or target.get("uploaded_by_id") != u.user_id:
+            await log_audit(db, u, "customer_portal_documents", "edit_denied", cust["id"], None, {"doc_id": doc_id, "reason": "not_customer_owned"})
+            raise HTTPException(status_code=403, detail="Unauthorized: You can only edit your own uploaded documents")
+
+        updates: Dict[str, Any] = {"updated_at": now_utc(), "visibility": "customer_owned", "uploaded_by_id": u.user_id}
+        if category is not None: updates["category"] = category
+        if doc_type is not None: updates["doc_type"] = doc_type
+        if document_no is not None: updates["document_no"] = document_no
+        if issue_date is not None:
+            updates["issue_date"] = issue_date
+            updates["document_date"] = issue_date
+        if expiry_date is not None: updates["expiry_date"] = expiry_date
+        if remarks is not None: updates["remarks"] = remarks
+        if description is not None: updates["description"] = description
+
+        if file and file.filename:
+            content = await file.read()
+            safe_name, _ = validate_upload_bytes(
+                file.filename, content, 10 * 1024 * 1024,
+                [".pdf", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".xls", ".xlsx", ".csv"],
+            )
+            ct = guess_content_type(safe_name, file.content_type)
+            old_key = target.get("storage_key") or target.get("file_path")
+            if storage_service is not None:
+                storage_key = storage_service.build_key("customer_docs", cust["id"], safe_name, item_id=doc_id)
+                meta = await run_in_threadpool(
+                    storage_service.put_bytes,
+                    storage_key, content, ct, "customer", cust["id"],
+                    file.filename or safe_name, u.user_id, "sensitive_kyc",
+                )
+                file_path = meta["storage_key"]
+                if old_key and old_key != file_path:
+                    await run_in_threadpool(storage_service.delete_object, old_key)
+                updates.update(meta)
+            else:
+                target_dir = uploads_dir / "customer_docs" / cust["id"]
+                target_dir.mkdir(parents=True, exist_ok=True)
+                file_path = str(target_dir / f"{doc_id}_{safe_name}")
+                with open(file_path, "wb") as f:
+                    f.write(content)
+            updates["name"] = file.filename or safe_name
+            updates["size"] = len(content)
+            updates["size_mb"] = round(len(content) / (1024 * 1024), 2)
+            updates["content_type"] = ct
+            updates["file_path"] = file_path
+
+        set_dict = {f"documents.$.{k}": v for k, v in updates.items()}
+        await db.customers.update_one({"id": cust["id"], "documents.id": doc_id}, {"$set": set_dict})
+        updated_cust = await db.customers.find_one({"id": cust["id"]}, {"_id": 0})
+        updated_doc = next((d for d in (updated_cust or {}).get("documents", []) if d.get("id") == doc_id), None)
+        await log_audit(db, u, "customer_portal_documents", "update", cust["id"], None, {"doc_id": doc_id})
+        return {"ok": True, "document": updated_doc}
+
+    @router.delete("/api/customer-portal/documents/{doc_id}")
+    async def delete_customer_own_document(doc_id: str, ctx: dict = Depends(get_current_customer)):
+        u = ctx["user"]
+        cust = ctx["customer"]
+        _require_cust_doc_action(u, "delete")
+
+        target = next((d for d in (cust.get("documents") or []) if d.get("id") == doc_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if target.get("visibility") != "customer_owned" or target.get("uploaded_by_id") != u.user_id:
+            await log_audit(db, u, "customer_portal_documents", "delete_denied", cust["id"], None, {"doc_id": doc_id, "reason": "not_customer_owned"})
+            raise HTTPException(status_code=403, detail="Unauthorized: You can only delete your own uploaded documents")
+
+        target_key = target.get("storage_key") or target.get("file_path")
+        if storage_service is not None and target_key:
+            await run_in_threadpool(storage_service.delete_object, target_key)
+        await db.customers.update_one({"id": cust["id"]}, {"$pull": {"documents": {"id": doc_id}}})
+        await log_audit(db, u, "customer_portal_documents", "delete", cust["id"], {"doc_id": doc_id}, None)
+        return {"ok": True, "deleted": True}
+
+    @router.get("/api/customer-portal/documents/{doc_id}/download")
+    async def download_customer_own_document(
+        doc_id: str,
+        token: Optional[str] = None,
+        download: bool = Query(False),
+        disposition: Optional[str] = Query(None),
+        format: Optional[str] = Query(None),
+        authorization: Optional[str] = Header(None),
+    ):
+        if not authorization and token:
+            authorization = f"Bearer {token}"
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="Missing authorization")
+        tok = authorization.split(" ", 1)[1].strip()
+        session = await db.user_sessions.find_one({"session_token": tok}, {"_id": 0})
+        if not session:
+            raise HTTPException(status_code=401, detail="Invalid session")
+        user_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
+        if not user_doc or user_doc.get("role") != "customer":
+            raise HTTPException(status_code=403, detail="Customer portal access required")
+        if enrich_user_fn is not None:
+            user_doc = await enrich_user_fn(user_doc)
+        if not has_effective_matrix_permission(user_doc, "customer_documents", "download"):
+            raise HTTPException(status_code=403, detail="Customer Role Matrix permission required to view/download documents")
+
+        uid = user_doc.get("user_id")
+        cust = await db.customers.find_one({"$or": [{"id": user_doc.get("customer_id")}, {"user_id": uid}]}, {"_id": 0})
+        if not cust:
+            raise HTTPException(status_code=404, detail="Customer record not found")
+        target = next((d for d in (cust.get("documents") or []) if d.get("id") == doc_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if target.get("visibility") != "customer_owned" or target.get("uploaded_by_id") != uid:
+            raise HTTPException(status_code=403, detail="Office internal documents cannot be accessed by customers")
+
+        storage_key = target.get("storage_key") or target.get("file_path", "")
+        filename = sanitize_filename(target.get("original_filename") or target.get("name", "document"))
+        ct = target.get("mime_type") or target.get("content_type") or guess_content_type(filename)
+        disp = "attachment" if (download or disposition == "attachment") else "inline"
+
+        if storage_service is not None and storage_service.is_s3_enabled and storage_key:
+            for cand_key in (storage_key, storage_service.legacy_path_to_key(storage_key)):
+                signed = await run_in_threadpool(
+                    storage_service.generate_presigned_get_url,
+                    cand_key, filename, ct, disp, True, None, True,
+                )
+                if signed:
+                    signed_url, ttl = signed
+                    if format == "json":
+                        return {"url": signed_url, "expires_in": ttl, "filename": filename, "content_type": ct}
+                    return RedirectResponse(url=signed_url, status_code=307, headers={"Cache-Control": "no-store, private"})
+
+        if storage_service is not None and storage_key:
+            sync_db = sync_db_getter() if sync_db_getter else None
+            try:
+                data, ct_loaded = await run_in_threadpool(storage_service.get_bytes_with_fallback, storage_key, sync_db, doc_id, filename)
+                return Response(content=data, media_type=ct_loaded, headers={"Content-Disposition": f'{disp}; filename="{filename}"'})
+            except HTTPException:
+                pass
+
+        fp = Path(target.get("file_path") or "")
+        if fp.exists():
+            return FileResponse(str(fp), media_type=ct, filename=filename)
+        raise HTTPException(status_code=404, detail="File not found")
 
     # =========================================================================
     # 3. SERVICE REQUEST SUBMISSION & DOCUMENT UPLOAD (Section 6 & 15)
@@ -558,6 +821,8 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
         user_doc = await db.users.find_one({"user_id": session["user_id"]}, {"_id": 0, "password_hash": 0})
         if not user_doc:
             raise HTTPException(status_code=401, detail="User not found")
+        if enrich_user_fn is not None:
+            user_doc = await enrich_user_fn(user_doc)
         current_role = user_doc.get("role")
         current_cust_id = user_doc.get("customer_id")
         current_uid = user_doc.get("user_id")
@@ -566,15 +831,22 @@ def make_service_request_router(db, get_current_user, require_admin, require_adm
         if not sr:
             raise HTTPException(status_code=404, detail="Service request not found")
 
-        # Object level authorization
-        if current_role == "customer" and sr.get("customer_id") != current_cust_id and sr.get("customer_user_id") != current_uid:
-            raise HTTPException(status_code=403, detail="Unauthorized: Access denied")
+        # Object & User Matrix authorization (Rule 5: customer SR files visible to staff with view OR edit rights)
+        if not is_admin_or_super(user_doc):
+            if current_role == "customer":
+                if sr.get("customer_id") != current_cust_id and sr.get("customer_user_id") != current_uid:
+                    raise HTTPException(status_code=403, detail="Unauthorized: Access denied")
+            else:
+                if not has_effective_matrix_permission(user_doc, "service_request_docs", "view"):
+                    raise HTTPException(status_code=403, detail="User Matrix view/edit right required to access service request files")
 
         # Locate doc in documents or completed_documents
         all_docs = sr.get("documents", []) + sr.get("completed_documents", [])
         target = next((d for d in all_docs if d.get("doc_id") == doc_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
+        if current_role == "customer" and target.get("visibility") == "office_internal":
+            raise HTTPException(status_code=403, detail="Office internal files cannot be accessed by customers")
 
         skey = target.get("storage_key") or target.get("relative_path") or ""
         fname = sanitize_filename(target.get("original_filename") or target.get("file_name", "document"))

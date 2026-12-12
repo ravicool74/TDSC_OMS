@@ -165,24 +165,22 @@ def make_user_router(db, get_current_user, require_admin, hash_password, put_obj
                     from role_routes import build_role_menu_matrix
                     doc["app_menu_matrix"] = role.get("app_menu_matrix", build_role_menu_matrix(doc["role_id"]))
 
-        # If user has custom app_menu_matrix, derive permissions and allowed_menus
-        if doc.get("app_menu_matrix"):
+        # If user has custom app_menu_matrix, derive permissions and allowed_menus (replace defaults cleanly unless Admin/Super Admin)
+        if doc.get("app_menu_matrix") and doc.get("role") not in ("super_admin", "admin") and doc.get("role_id") not in ("super_admin", "admin"):
             from role_routes import derive_permissions_and_menus_from_matrix
             d_menus, d_perms = derive_permissions_and_menus_from_matrix(doc["app_menu_matrix"])
-            existing_perms = doc.get("permissions") or {}
-            for mod, acts in d_perms.items():
-                existing_perms[mod] = list(set(existing_perms.get(mod, []) + acts))
-            doc["permissions"] = existing_perms
-            doc["allowed_menus"] = list(set((doc.get("allowed_menus") or []) + d_menus))
+            doc["permissions"] = d_perms
+            doc["allowed_menus"] = d_menus
 
-        # Super Admin override
+        # Super Admin / Admin override (Rule 1: User Matrix does not restrict Super Admin or Admin)
         if doc.get("role") == "super_admin" or doc.get("role_id") == "super_admin":
             from role_routes import ALL_MENU_IDS, get_all_perms, build_role_menu_matrix
             doc["permissions"] = get_all_perms()
             doc["allowed_menus"] = list(ALL_MENU_IDS)
             doc["app_menu_matrix"] = build_role_menu_matrix("super_admin")
-        elif not doc.get("allowed_menus") and doc.get("role") == "admin":
-            from role_routes import ALL_MENU_IDS, build_role_menu_matrix
+        elif doc.get("role") == "admin" or doc.get("role_id") == "admin":
+            from role_routes import ALL_MENU_IDS, get_all_perms, build_role_menu_matrix
+            doc["permissions"] = get_all_perms()
             doc["allowed_menus"] = list(ALL_MENU_IDS)
             if not doc.get("app_menu_matrix"):
                 doc["app_menu_matrix"] = build_role_menu_matrix("admin")

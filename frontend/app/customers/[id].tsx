@@ -11,7 +11,7 @@ import { ScreenHeader } from '@/src/ScreenHeader';
 import { useAuth } from '@/src/AuthContext';
 import { confirm, notify } from '@/src/dialog';
 import { daysUntil, formatDscDateTime } from '@/src/dateUtils';
-import { canWrite, canAction } from '@/src/rbac';
+import { canWrite, canAction, canDocAction } from '@/src/rbac';
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const humanSize = (b: number) => b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 / 1024).toFixed(2)} MB`;
@@ -47,8 +47,12 @@ export default function CustomerDetail() {
   const router = useRouter();
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin' || (user?.role as string) === 'super_admin';
-  const canEdit = isAdmin || user?.role === 'manager' || canWrite(user, 'customers') || canAction(user, 'customers', 'edit');
-  const canDelete = isAdmin || canAction(user, 'customers', 'delete');
+  const canViewDocs = canDocAction(user, 'customers', 'view');
+  const canAddDocs = canDocAction(user, 'customers', 'add');
+  const canEditDocs = canDocAction(user, 'customers', 'edit');
+  const canDeleteDocs = canDocAction(user, 'customers', 'delete');
+  const canEdit = isAdmin || canEditDocs || canAction(user, 'customers', 'edit');
+  const canDelete = isAdmin || canDeleteDocs;
 
   const [c, setC] = useState<any | null>(null);
   const [revealed, setRevealed] = useState<Record<string, string>>({});
@@ -803,6 +807,8 @@ export default function CustomerDetail() {
         {/* ========================================================================= */}
         {/* SECTION 1: VALIDITY & COMPLIANCE DOCUMENTS */}
         {/* ========================================================================= */}
+        {canViewDocs ? (
+        <>
         <Card>
           <View style={styles.sectionHeaderRow}>
             <View style={{ flex: 1 }}>
@@ -817,7 +823,7 @@ export default function CustomerDetail() {
                 Contractor Registration, DSC Certificate, Trade / Labour Licenses with Issue Date, Expiry Date & Expiry Alerts.
               </Text>
             </View>
-            {canEdit && (
+            {canAddDocs && (
               <Pressable
                 testID="add-validity-line-btn"
                 onPress={() => {
@@ -1089,12 +1095,12 @@ export default function CustomerDetail() {
                         <Pressable onPress={() => handleDownloadDoc(doc)} style={styles.actionIconBtn} hitSlop={8} testID={`download-${doc.id}`}>
                           <Ionicons name="download-outline" size={18} color="#059669" />
                         </Pressable>
-                        {canEdit && (
+                        {canEditDocs && (
                           <Pressable onPress={() => startEditDoc(doc)} style={styles.actionIconBtn} hitSlop={8} testID={`edit-${doc.id}`}>
                             <Ionicons name="create-outline" size={18} color="#B45309" />
                           </Pressable>
                         )}
-                        {canEdit && (
+                        {canDeleteDocs && (
                           <Pressable onPress={() => removeDoc(doc.id)} style={styles.actionIconBtn} hitSlop={8} testID={`delete-${doc.id}`}>
                             <Ionicons name="trash-outline" size={18} color={colors.error} />
                           </Pressable>
@@ -1125,7 +1131,7 @@ export default function CustomerDetail() {
                 PAN Card, Aadhar, Bank Statements, BoQ & General attachments without validity requirement (Max 10 MB per file).
               </Text>
             </View>
-            {canEdit && (
+            {canAddDocs && (
               <Pressable
                 testID="add-general-line-btn"
                 onPress={() => {
@@ -1331,12 +1337,12 @@ export default function CustomerDetail() {
                         <Pressable onPress={() => handleDownloadDoc(doc)} style={styles.actionIconBtn} hitSlop={8} testID={`download-gen-${slNo}`}>
                           <Ionicons name="download-outline" size={18} color="#059669" />
                         </Pressable>
-                        {!doc.is_legacy && canEdit && (
+                        {!doc.is_legacy && canEditDocs && (
                           <Pressable onPress={() => startEditDoc(doc)} style={styles.actionIconBtn} hitSlop={8} testID={`edit-gen-${slNo}`}>
                             <Ionicons name="create-outline" size={18} color="#B45309" />
                           </Pressable>
                         )}
-                        {!doc.is_legacy && canEdit && (
+                        {!doc.is_legacy && canDeleteDocs && (
                           <Pressable onPress={() => removeDoc(doc.id)} style={styles.actionIconBtn} hitSlop={8} testID={`delete-gen-${slNo}`}>
                             <Ionicons name="trash-outline" size={18} color={colors.error} />
                           </Pressable>
@@ -1349,6 +1355,18 @@ export default function CustomerDetail() {
             </View>
           )}
         </Card>
+        </>
+        ) : (
+          <Card>
+            <View style={styles.emptySlot}>
+              <Ionicons name="lock-closed-outline" size={32} color={colors.error} />
+              <Text style={styles.emptySlotText}>Contractor Documents Restricted</Text>
+              <Text style={styles.muted}>
+                Aapke User Matrix me Contractors Directory documents dekhne ka View right enable nahi hai.
+              </Text>
+            </View>
+          </Card>
+        )}
       </ScrollView>
 
       {/* Upload Document Modal */}

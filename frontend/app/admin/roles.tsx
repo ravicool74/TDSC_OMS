@@ -269,6 +269,12 @@ export default function RolesScreen() {
         write: hasWrite,
         actions: STANDARD_ACTIONS.filter(a => nextActions[a.key]).map(a => a.key),
       };
+      // Sync paired 'customers' entry across Business and More -> Operations & Services
+      if (menuType === 'business' && key === 'customers') {
+        if (!copy.more) copy.more = {};
+        if (!copy.more.operations_services) copy.more.operations_services = {};
+        copy.more.operations_services.customers = copy[menuType][key];
+      }
       return copy;
     });
   };
@@ -301,6 +307,10 @@ export default function RolesScreen() {
         write: hasWrite,
         actions: STANDARD_ACTIONS.filter(a => nextActions[a.key]).map(a => a.key),
       };
+      if (secKey === 'operations_services' && key === 'customers') {
+        if (!copy.business) copy.business = {};
+        copy.business.customers = copy.more[secKey][key];
+      }
       return copy;
     });
   };

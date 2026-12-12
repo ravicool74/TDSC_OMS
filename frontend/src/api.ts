@@ -952,6 +952,93 @@ export const api = {
   getCustomerStats: async () => {
     return request<any>('/customer-portal/stats');
   },
+  getCustomerOwnDocuments: async () => {
+    return request<{ items: any[]; total: number }>('/customer-portal/documents');
+  },
+  uploadCustomerOwnDocument: async (payload: {
+    file: { uri: string; name: string; type?: string };
+    category?: string;
+    doc_type?: string;
+    document_no?: string;
+    issue_date?: string;
+    expiry_date?: string;
+    description?: string;
+    remarks?: string;
+  }) => {
+    const token = await tokenStore.get();
+    const form = new FormData();
+    if (Platform.OS === 'web') {
+      const blob = await (await fetch(payload.file.uri)).blob();
+      form.append('file', blob, payload.file.name);
+    } else {
+      form.append('file', { uri: payload.file.uri, name: payload.file.name, type: payload.file.type || 'application/pdf' } as any);
+    }
+    if (payload.category) form.append('category', payload.category);
+    if (payload.doc_type) form.append('doc_type', payload.doc_type);
+    if (payload.document_no) form.append('document_no', payload.document_no);
+    if (payload.issue_date) form.append('issue_date', payload.issue_date);
+    if (payload.expiry_date) form.append('expiry_date', payload.expiry_date);
+    if (payload.description) form.append('description', payload.description);
+    if (payload.remarks) form.append('remarks', payload.remarks);
+
+    const res = await fetch(`${getBaseUrl()}/api/customer-portal/documents`, {
+      method: 'POST',
+      body: form as any,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error((data && data.detail) || `Upload failed (${res.status})`);
+    return data;
+  },
+  updateCustomerOwnDocument: async (
+    docId: string,
+    payload: {
+      file?: { uri: string; name: string; type?: string } | null;
+      category?: string;
+      doc_type?: string;
+      document_no?: string;
+      issue_date?: string;
+      expiry_date?: string;
+      description?: string;
+      remarks?: string;
+    }
+  ) => {
+    const token = await tokenStore.get();
+    const form = new FormData();
+    if (payload.file) {
+      if (Platform.OS === 'web') {
+        const blob = await (await fetch(payload.file.uri)).blob();
+        form.append('file', blob, payload.file.name);
+      } else {
+        form.append('file', { uri: payload.file.uri, name: payload.file.name, type: payload.file.type || 'application/pdf' } as any);
+      }
+    }
+    if (payload.category !== undefined) form.append('category', payload.category);
+    if (payload.doc_type !== undefined) form.append('doc_type', payload.doc_type);
+    if (payload.document_no !== undefined) form.append('document_no', payload.document_no);
+    if (payload.issue_date !== undefined) form.append('issue_date', payload.issue_date);
+    if (payload.expiry_date !== undefined) form.append('expiry_date', payload.expiry_date);
+    if (payload.description !== undefined) form.append('description', payload.description);
+    if (payload.remarks !== undefined) form.append('remarks', payload.remarks);
+
+    const res = await fetch(`${getBaseUrl()}/api/customer-portal/documents/${docId}`, {
+      method: 'PATCH',
+      body: form as any,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    if (!res.ok) throw new Error((data && data.detail) || `Update failed (${res.status})`);
+    return data;
+  },
+  deleteCustomerOwnDocument: async (docId: string) => {
+    return request<{ ok: boolean; deleted: boolean }>(`/customer-portal/documents/${docId}`, { method: 'DELETE' });
+  },
+  customerOwnDocumentDownloadUrl: async (docId: string, download = false) => {
+    const token = await tokenStore.get();
+    return `${getBaseUrl()}/api/customer-portal/documents/${docId}/download?token=${encodeURIComponent(token || '')}${download ? '&download=true' : ''}`;
+  },
   getCustomerServiceRequests: async (params?: { status?: string; search?: string; page?: number; limit?: number }) => {
     const sp = new URLSearchParams();
     if (params?.status) sp.append('status', params.status);

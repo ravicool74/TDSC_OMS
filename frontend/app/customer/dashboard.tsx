@@ -7,6 +7,7 @@ import { api } from '@/src/api';
 import { useAuth } from '@/src/AuthContext';
 import { CustomerLayout } from '@/src/CustomerLayout';
 import { Card, StatusBadge, ScreenLoader, PrimaryButton } from '@/src/ui';
+import { canDocAction } from '@/src/rbac';
 
 export default function CustomerDashboardScreen() {
   const router = useRouter();
@@ -166,6 +167,22 @@ export default function CustomerDashboardScreen() {
               Contractor details, registration numbers & password settings
             </Text>
           </Pressable>
+
+          {canDocAction(user, 'customer_documents', 'view') && (
+            <Pressable
+              style={styles.hubCard}
+              onPress={() => router.push('/customer/documents' as any)}
+              testID="hub-customer-documents"
+            >
+              <View style={[styles.hubIconWrap, { backgroundColor: '#DBEAFE' }]}>
+                <Ionicons name="folder-open" size={24} color="#2563EB" />
+              </View>
+              <Text style={styles.hubTitle}>My Documents ({stats?.my_documents ?? 0})</Text>
+              <Text style={styles.hubSubtitle}>
+                Upload, view, edit & delete your self-uploaded documents
+              </Text>
+            </Pressable>
+          )}
 
           <Pressable
             style={styles.hubCard}

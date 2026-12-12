@@ -35,7 +35,15 @@ from starlette.middleware.cors import CORSMiddleware
 from security_vault import log_audit_entry, encrypt_credential, decrypt_credential, mask_credential
 from branch_routes import make_branch_router
 from post_routes import make_post_router
-from role_routes import make_role_router, ALL_MENU_IDS, get_all_perms, build_role_menu_matrix, derive_permissions_and_menus_from_matrix
+from role_routes import (
+    make_role_router,
+    ALL_MENU_IDS,
+    get_all_perms,
+    build_role_menu_matrix,
+    derive_permissions_and_menus_from_matrix,
+    has_effective_matrix_permission,
+    is_admin_or_super,
+)
 from user_routes import make_user_router
 from service_routes import make_service_router
 from audit_routes import make_audit_router, make_user_activity_router
@@ -1280,22 +1288,21 @@ async def enrich_user_permissions(user_doc: dict) -> dict:
         if not user_doc.get("app_menu_matrix"):
             user_doc["app_menu_matrix"] = role_doc.get("app_menu_matrix", build_role_menu_matrix(role_key))
 
-    # If user has custom app_menu_matrix, derive permissions and allowed_menus to ensure custom permissions take effect
+    # If user has custom app_menu_matrix and is NOT admin/super_admin, matrix overrides defaults strictly (never merge back revoked rights)
     custom_matrix = user_doc.get("app_menu_matrix")
     if custom_matrix and isinstance(custom_matrix, dict) and any(custom_matrix.values()):
-        d_menus, d_perms = derive_permissions_and_menus_from_matrix(custom_matrix)
-        existing_perms = user_doc.get("permissions") or {}
-        for mod, acts in d_perms.items():
-            existing_perms[mod] = list(set(existing_perms.get(mod, []) + acts))
-        user_doc["permissions"] = existing_perms
-        user_doc["allowed_menus"] = list(set((user_doc.get("allowed_menus") or []) + d_menus))
+        if not is_admin_or_super(user_doc):
+            d_menus, d_perms = derive_permissions_and_menus_from_matrix(custom_matrix)
+            user_doc["permissions"] = d_perms
+            user_doc["allowed_menus"] = d_menus
 
-    # If user is super_admin, grant full permissions and all menus
+    # Super Admin and Admin bypass User Matrix restrictions (Rule 1)
     if user_doc.get("role") == "super_admin" or user_doc.get("role_id") == "super_admin":
         user_doc["permissions"] = get_all_perms()
         user_doc["allowed_menus"] = list(ALL_MENU_IDS)
         user_doc["app_menu_matrix"] = build_role_menu_matrix("super_admin")
-    elif not user_doc.get("allowed_menus") and user_doc.get("role") == "admin":
+    elif user_doc.get("role") == "admin" or user_doc.get("role_id") == "admin":
+        user_doc["permissions"] = get_all_perms()
         user_doc["allowed_menus"] = list(ALL_MENU_IDS)
         if not user_doc.get("app_menu_matrix"):
             user_doc["app_menu_matrix"] = build_role_menu_matrix("admin")
@@ -1328,11 +1335,7 @@ def check_user_has_route_permission(current: User, request: Request, require_adm
     Checks whether the current user has custom permissions or matrix rights
     to execute the requested endpoint action.
     """
-    if current.role == "super_admin" or getattr(current, "role_id", None) == "super_admin":
-        return True
-    if current.role == "admin" or getattr(current, "role_id", None) == "admin":
-        return True
-    if not require_admin_level and current.role in ("manager", "branch_manager"):
+    if is_admin_or_super(current):
         return True
 
     path = request.url.path.lower()
@@ -1376,13 +1379,9 @@ def check_user_has_route_permission(current: User, request: Request, require_adm
             return True
         return False
 
-    # 1. Customers Master & KYC
+    # 1. Customers Master & KYC (strictly follows User Matrix for all non-admin roles)
     if "/customers" in path:
-        if has_module_action("customers", action):
-            return True
-        cust_item = (matrix.get("business") or {}).get("customers") or (matrix.get("more", {}).get("operations_services") or {}).get("customers")
-        if item_matches_action(cust_item, action):
-            return True
+        return has_effective_matrix_permission(current, "customers", action)
 
     # 2. Invoices / Sales / Estimates / Proforma / Challans
     if any(k in path for k in ("/invoices", "/estimates", "/proforma", "/challans", "/sale-returns", "/sales")):
@@ -1491,11 +1490,11 @@ async def require_admin(request: Request, current: User = Depends(get_current_us
 
 
 async def require_admin_or_manager(request: Request, current: User = Depends(get_current_user)) -> User:
-    if current.role in ("admin", "super_admin", "manager", "branch_manager"):
+    if is_admin_or_super(current):
         return current
     if check_user_has_route_permission(current, request, require_admin_level=False):
         return current
-    raise HTTPException(status_code=403, detail="Manager, Admin, or Super Admin access required")
+    raise HTTPException(status_code=403, detail="Unauthorized: insufficient role/user matrix permission")
 
 
 # ============ Auth routes ============
@@ -1806,19 +1805,47 @@ async def search_customers(q: str = "", limit: int = 25, current: User = Depends
     return [Customer(**d) for d in docs[:limit]]
 
 
+def _filter_customer_files_for_user(cust_doc: dict, current: User) -> dict:
+    """Filter customer documents/attachments by User Matrix & customer_owned isolation."""
+    out = dict(cust_doc)
+    if is_admin_or_super(current):
+        return out
+    if current.role == "customer":
+        can_view_own = has_effective_matrix_permission(current, "customer_documents", "view")
+        if not can_view_own:
+            out["documents"] = []
+            out["attachments"] = []
+        else:
+            out["documents"] = [
+                d for d in (out.get("documents") or [])
+                if d.get("visibility") == "customer_owned" and d.get("uploaded_by_id") == current.user_id
+            ]
+            out["attachments"] = []
+        return out
+
+    if not has_effective_matrix_permission(current, "customers", "view"):
+        out["documents"] = []
+        out["attachments"] = []
+    return out
+
+
 @api_router.get("/customers", response_model=List[Customer])
 async def list_customers(
     branch: Optional[str] = Query(None),
     district: Optional[str] = Query(None),
     current: User = Depends(get_current_user)
 ):
+    if current.role == "customer":
+        q_self = {"$or": [{"id": current.customer_id}, {"user_id": current.user_id}]}
+        docs = await db.customers.find(q_self, {"_id": 0}).to_list(10)
+        return [Customer(**_filter_customer_files_for_user(d, current)) for d in docs]
     query: dict = {}
     if branch and branch != "All":
         query["$or"] = [{"branch_name": branch}, {"branch_id": branch}]
     if district and district != "All":
         query["district"] = district
     docs = await db.customers.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
-    return [Customer(**d) for d in docs]
+    return [Customer(**_filter_customer_files_for_user(d, current)) for d in docs]
 
 
 @api_router.get("/customers/document-expiry-alerts")
@@ -1833,7 +1860,10 @@ async def get_customer(cid: str, current: User = Depends(get_current_user)):
     d = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]}, {"_id": 0})
     if not d:
         raise HTTPException(status_code=404, detail="Not found")
-    return Customer(**d)
+    if current.role == "customer":
+        if d.get("id") != current.customer_id and d.get("customer_user_id") != current.user_id:
+            raise HTTPException(status_code=403, detail="Unauthorized")
+    return Customer(**_filter_customer_files_for_user(d, current))
 
 
 @api_router.put("/customers/{cid}", response_model=Customer)
@@ -1971,6 +2001,9 @@ MAX_CUSTOMER_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 @api_router.post("/customers/{cid}/attachments", response_model=Customer)
 async def upload_customer_file(cid: str, file: UploadFile = File(...), current: User = Depends(get_current_user)):
+    if not (has_effective_matrix_permission(current, "customers", "add") or has_effective_matrix_permission(current, "customers", "edit")):
+        await log_audit_entry(db=db, user=current, module="customer_documents", action="upload_denied", record_id=cid, old_value=None, new_value={"reason": "user_matrix_denied"})
+        raise HTTPException(status_code=403, detail="User matrix permission required to upload contractor files")
     cust = await db.customers.find_one({"id": cid}, {"_id": 0})
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -1993,22 +2026,28 @@ async def upload_customer_file(cid: str, file: UploadFile = File(...), current: 
         "name": file.filename or safe_name,
         "size": meta["file_size"],
         "content_type": meta["mime_type"],
+        "uploaded_by_id": current.user_id,
+        "uploaded_by_role": current.role,
+        "visibility": "office_internal",
         **meta,
     }
     await db.customers.update_one({"id": cid}, {"$push": {"attachments": attachment}})
     updated = await db.customers.find_one({"id": cid}, {"_id": 0})
-    return Customer(**updated)
+    return Customer(**_filter_customer_files_for_user(updated, current))
 
 
 @api_router.delete("/customers/{cid}/attachments", response_model=Customer)
 async def delete_customer_attachment(cid: str, path: str, current: User = Depends(get_current_user)):
+    if not has_effective_matrix_permission(current, "customers", "delete"):
+        await log_audit_entry(db=db, user=current, module="customer_documents", action="delete_denied", record_id=cid, old_value=None, new_value={"path": path, "reason": "user_matrix_denied"})
+        raise HTTPException(status_code=403, detail="User matrix delete permission required")
     cust = await db.customers.find_one({"id": cid}, {"_id": 0})
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found")
     await run_in_threadpool(delete_object, path)
     await db.customers.update_one({"id": cid}, {"$pull": {"attachments": {"path": path}}})
     updated = await db.customers.find_one({"id": cid}, {"_id": 0})
-    return Customer(**updated)
+    return Customer(**_filter_customer_files_for_user(updated, current))
 
 
 # ============ Employees ============
@@ -7349,18 +7388,58 @@ async def download_file(
     if not user_doc:
         raise HTTPException(status_code=401, detail="Invalid user session")
 
+    user_doc = await enrich_user_permissions(user_doc)
     role = user_doc.get("role", "employee")
     uid = user_doc.get("user_id")
     cust_id = user_doc.get("customer_id")
     norm_path = full_path.replace("\\", "/").lstrip("/")
     is_sensitive = is_sensitive_key_or_path(norm_path)
 
-    # Strict RBAC for sensitive Aadhaar / PAN / KYC / customer_docs / user_docs paths
-    if is_sensitive and role not in ("admin", "super_admin", "manager"):
-        owns_customer_doc = bool(cust_id and f"customer_docs/{cust_id}/" in norm_path)
-        owns_user_doc = bool(uid and f"user_docs/{uid}/" in norm_path)
-        if not (owns_customer_doc or owns_user_doc):
-            raise HTTPException(status_code=403, detail="Unauthorized access to sensitive document")
+    # Strict RBAC for customer_docs, customer_attachments, service_requests, user_docs
+    is_cust_vault_path = ("customer_docs/" in norm_path) or ("customer_attachments/" in norm_path)
+    is_sr_path = "service_requests/" in norm_path
+    if not is_admin_or_super(user_doc):
+        if role == "customer":
+            if is_cust_vault_path:
+                owns_customer_folder = bool(cust_id and f"/{cust_id}/" in f"/{norm_path}")
+                if not owns_customer_folder or not has_effective_matrix_permission(user_doc, "customer_documents", "view"):
+                    raise HTTPException(status_code=403, detail="Unauthorized access to internal documents")
+                cust_rec = await db.customers.find_one({"id": cust_id}, {"_id": 0, "documents": 1})
+                matched_doc = next(
+                    (
+                        d for d in (cust_rec or {}).get("documents", [])
+                        if (d.get("storage_key") == norm_path or d.get("file_path") == norm_path or norm_path.endswith("/" + str(d.get("file_path") or "")))
+                    ),
+                    None,
+                )
+                if not matched_doc or matched_doc.get("visibility") != "customer_owned" or matched_doc.get("uploaded_by_id") != uid:
+                    await log_audit_entry(db=db, user=User(**user_doc), module="files_sensitive", action="access_denied", record_id=norm_path, old_value=None, new_value={"reason": "office_internal_or_not_owner"})
+                    raise HTTPException(status_code=403, detail="Office internal files cannot be accessed by customers")
+            elif is_sr_path:
+                sr_rec = await db.service_requests.find_one(
+                    {
+                        "$or": [{"customer_id": cust_id}, {"customer_user_id": uid}],
+                        "documents": {"$elemMatch": {"$or": [{"storage_key": norm_path}, {"relative_path": norm_path}]}},
+                    },
+                    {"_id": 0, "id": 1},
+                )
+                if not sr_rec:
+                    raise HTTPException(status_code=403, detail="Unauthorized access to service request file")
+            elif is_sensitive:
+                raise HTTPException(status_code=403, detail="Unauthorized access to sensitive document")
+        else:
+            # Non-admin staff must strictly satisfy effective User Matrix
+            if is_cust_vault_path:
+                if not has_effective_matrix_permission(user_doc, "customers", "download"):
+                    await log_audit_entry(db=db, user=User(**user_doc), module="files_sensitive", action="access_denied", record_id=norm_path, old_value=None, new_value={"reason": "user_matrix_denied"})
+                    raise HTTPException(status_code=403, detail="User matrix view/download right required for contractor files")
+            elif is_sr_path:
+                if not has_effective_matrix_permission(user_doc, "service_request_docs", "view"):
+                    raise HTTPException(status_code=403, detail="User matrix view/edit right required for service request files")
+            elif is_sensitive:
+                owns_user_doc = bool(uid and f"user_docs/{uid}/" in norm_path)
+                if not owns_user_doc and role != "manager":
+                    raise HTTPException(status_code=403, detail="Unauthorized access to sensitive document")
 
     if is_sensitive:
         await log_audit_entry(
@@ -7968,7 +8047,7 @@ api_router.include_router(make_service_router(db, get_current_user, require_admi
 api_router.include_router(make_audit_router(db, get_current_user, require_admin))
 api_router.include_router(make_user_activity_router(db, get_current_user))
 api_router.include_router(make_notification_router(db, get_current_user))
-api_router.include_router(make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=storage_service, sync_db_getter=get_sync_db))
+api_router.include_router(make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=storage_service, sync_db_getter=get_sync_db, enrich_user_fn=enrich_user_permissions))
 api_router.include_router(make_accounting_extra_router(db, get_current_user, require_admin, require_admin_or_manager))
 api_router.include_router(make_gps_router(db, get_current_user, require_admin_or_manager))
 api_router.include_router(make_task_workflow_router(db, get_current_user, require_admin, require_admin_or_manager))
@@ -7986,7 +8065,7 @@ api_router.include_router(make_service_workflow_router(db, get_current_user, req
 api_router.include_router(make_district_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_expense_approval_router(db, get_current_user, require_admin, log_audit_entry))
 api_router.include_router(make_public_inquiries_router(db, get_current_user, log_audit_entry, customer_model_cls=Customer, duplicate_customer_finder=_find_customer_duplicate, customer_account_ensurer=ensure_customer_account))
-app.include_router(make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, LOCAL_STORAGE_DIR, storage_service=storage_service, sync_db_getter=get_sync_db))
+app.include_router(make_service_request_router(db, get_current_user, require_admin, require_admin_or_manager, log_audit_entry, LOCAL_STORAGE_DIR, storage_service=storage_service, sync_db_getter=get_sync_db, enrich_user_fn=enrich_user_permissions))
 app.include_router(api_router)
 app.add_middleware(
     CORSMiddleware,

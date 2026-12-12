@@ -7,7 +7,7 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 ALL_MODULES = [
-    "dashboard", "branches", "posts", "users", "roles", "customers", "services",
+    "dashboard", "branches", "posts", "users", "roles", "customers", "customer_documents", "services",
     "tasks", "sales", "purchases", "expenses", "banking", "employees", "payroll",
     "attendance", "leaves", "gps_tracking", "documents", "reports", "notifications",
     "audit_logs", "settings"
@@ -102,6 +102,7 @@ FOUR_MENU_STRUCTURE = {
                     {"key": "public_inquiries", "title": "Public Inquiries", "icon": "globe-outline", "route": "/inquiries"},
                     {"key": "accounting", "title": "Accounting & Invoices", "icon": "wallet", "route": "/accounting/menu"},
                     {"key": "reports", "title": "Financial & Accounting Reports", "icon": "bar-chart", "route": "/accounting/reports"},
+                    {"key": "customer_requests", "title": "Service Request by Customer (Queue)", "icon": "clipboard", "route": "/tasks/service-requests"},
                     {"key": "services", "title": "Service Master & Workflows", "icon": "construct", "route": "/services"},
                     {"key": "expiry_alerts", "title": "Document & DSC Expiry Alerts", "icon": "alert-circle", "route": "/customers/expiry-alerts"},
                     {"key": "gps_tracking", "title": "Field Staff GPS Tracking", "icon": "navigate", "route": "/gps/tracking"},
@@ -134,6 +135,13 @@ FOUR_MENU_STRUCTURE = {
                     {"key": "settings", "title": "System Settings & Backup", "icon": "settings", "route": "/admin/settings"},
                 ],
             },
+            {
+                "section_key": "customer_portal",
+                "section_title": "Customer / Contractor Portal",
+                "items": [
+                    {"key": "customer_documents", "title": "Customer My Documents", "icon": "folder-open", "route": "/customer/documents"},
+                ],
+            },
         ],
     },
 }
@@ -158,6 +166,57 @@ def make_menu_item(view: bool, write: bool) -> dict:
     }
 
 def build_role_menu_matrix(role_id: str) -> dict:
+    if role_id == "customer":
+        return {
+            "dashboard": {
+                "financial_overview": make_menu_item(False, False),
+                "operations_metrics": make_menu_item(False, False),
+                "urgent_tenders": make_menu_item(False, False),
+                "quick_actions": make_menu_item(False, False),
+            },
+            "business": {
+                "customers": make_menu_item(False, False),
+                "accounts": make_menu_item(False, False),
+            },
+            "task": {
+                "payment_followup": make_menu_item(False, False),
+                "task_followup": make_menu_item(True, True),
+            },
+            "more": {
+                "operations_services": {
+                    "customers": make_menu_item(False, False),
+                    "public_inquiries": make_menu_item(False, False),
+                    "accounting": make_menu_item(False, False),
+                    "reports": make_menu_item(False, False),
+                    "customer_requests": make_menu_item(False, False),
+                    "services": make_menu_item(False, False),
+                    "expiry_alerts": make_menu_item(False, False),
+                    "gps_tracking": make_menu_item(False, False),
+                    "documents": make_menu_item(False, False),
+                    "tenders": make_menu_item(False, False),
+                    "tender_calling": make_menu_item(False, False),
+                    "simple_accounts": make_menu_item(False, False),
+                },
+                "human_resources": {
+                    "employees": make_menu_item(False, False),
+                    "attendance_leaves": make_menu_item(False, False),
+                    "payroll": make_menu_item(False, False),
+                    "attendance_settings": make_menu_item(False, False),
+                },
+                "enterprise_administration": {
+                    "branches": make_menu_item(False, False),
+                    "posts": make_menu_item(False, False),
+                    "users": make_menu_item(False, False),
+                    "roles": make_menu_item(False, False),
+                    "audit_logs": make_menu_item(False, False),
+                    "settings": make_menu_item(False, False),
+                },
+                "customer_portal": {
+                    "customer_documents": make_menu_item(True, True),
+                },
+            },
+        }
+
     is_super = role_id in ("super_admin", "admin")
     is_manager = role_id in ("branch_manager", "assistant_branch_manager")
     is_accountant = role_id == "accountant"
@@ -185,6 +244,7 @@ def build_role_menu_matrix(role_id: str) -> dict:
                 "public_inquiries": make_menu_item(True, True),
                 "accounting": make_menu_item(is_super or is_manager or is_accountant, is_super or is_manager or is_accountant),
                 "reports": make_menu_item(is_super or is_manager or is_accountant, is_super or is_accountant),
+                "customer_requests": make_menu_item(is_super or is_manager or is_deo, is_super or is_manager or is_deo),
                 "services": make_menu_item(is_super or is_manager or is_deo, is_super),
                 "expiry_alerts": make_menu_item(is_super or is_manager or is_deo, is_super or is_manager),
                 "gps_tracking": make_menu_item(is_super or is_manager or is_field, is_super or is_field),
@@ -206,6 +266,9 @@ def build_role_menu_matrix(role_id: str) -> dict:
                 "roles": make_menu_item(is_super, is_super),
                 "audit_logs": make_menu_item(is_super, False),
                 "settings": make_menu_item(is_super, is_super),
+            },
+            "customer_portal": {
+                "customer_documents": make_menu_item(is_super, is_super),
             },
         },
     }
@@ -401,8 +464,116 @@ def derive_permissions_and_menus_from_matrix(matrix: dict) -> tuple:
                 allowed_menus.append("settings")
                 add_perm("settings", acts)
 
+    cp = more.get("customer_portal") or {}
+    for k, item in cp.items():
+        acts = extract_actions(item)
+        if acts:
+            allowed_menus.append(k)
+            if k == "customer_documents":
+                allowed_menus.append("customer_documents")
+                add_perm("customer_documents", acts)
+
+    for k, item in ops.items():
+        if k == "customer_requests":
+            acts = extract_actions(item)
+            if acts:
+                add_perm("tasks", acts)
+
     unique_allowed = list(dict.fromkeys(allowed_menus))
     return unique_allowed, permissions
+
+
+def is_admin_or_super(user_or_dict: Any) -> bool:
+    if not user_or_dict:
+        return False
+    role = getattr(user_or_dict, "role", None) if not isinstance(user_or_dict, dict) else user_or_dict.get("role")
+    role_id = getattr(user_or_dict, "role_id", None) if not isinstance(user_or_dict, dict) else user_or_dict.get("role_id")
+    return role in ("super_admin", "admin") or role_id in ("super_admin", "admin")
+
+
+def _matrix_item_allows(item: Any, action: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    act = (action or "view").lower()
+    raw_actions = item.get("actions") if isinstance(item.get("actions"), list) else []
+    if act in ("view", "search"):
+        return bool(item.get("view") or item.get("search") or "view" in raw_actions or "search" in raw_actions)
+    if act in ("download", "preview"):
+        return bool(
+            item.get("view")
+            or item.get("download")
+            or item.get("export")
+            or any(a in raw_actions for a in ("view", "download", "export"))
+        )
+    if act in item:
+        return bool(item.get(act))
+    if act in raw_actions:
+        return True
+    if act in ("add", "edit", "delete") and isinstance(item.get("write"), bool) and not raw_actions:
+        return bool(item.get("write"))
+    return False
+
+
+def has_effective_matrix_permission(user_or_dict: Any, module_key: str, action: str = "view") -> bool:
+    """
+    Evaluate effective User Matrix permission strictly:
+    - Super Admin & Admin bypass User Matrix (Rule 1).
+    - Non-admin staff strictly obey their effective User Matrix (app_menu_matrix overrides Role defaults).
+    - Customers strictly obey customer Role Matrix for 'customer_documents' only.
+    """
+    if not user_or_dict:
+        return False
+    if is_admin_or_super(user_or_dict):
+        return True
+
+    role = getattr(user_or_dict, "role", None) if not isinstance(user_or_dict, dict) else user_or_dict.get("role")
+    matrix = (getattr(user_or_dict, "app_menu_matrix", None) if not isinstance(user_or_dict, dict) else user_or_dict.get("app_menu_matrix")) or {}
+    perms = (getattr(user_or_dict, "permissions", None) if not isinstance(user_or_dict, dict) else user_or_dict.get("permissions")) or {}
+
+    if module_key == "customers":
+        if role == "customer":
+            return False
+        biz_cust = (matrix.get("business") or {}).get("customers")
+        more_cust = ((matrix.get("more") or {}).get("operations_services") or {}).get("customers")
+        if isinstance(biz_cust, dict):
+            return _matrix_item_allows(biz_cust, action)
+        if isinstance(more_cust, dict):
+            return _matrix_item_allows(more_cust, action)
+        mod_list = perms.get("customers") or []
+        if action in ("download", "preview"):
+            return any(a in mod_list for a in ("view", "download", "export"))
+        if action in ("add", "edit", "delete"):
+            return action in mod_list or "write" in mod_list
+        return action in mod_list
+
+    if module_key == "customer_documents":
+        cp_doc = ((matrix.get("more") or {}).get("customer_portal") or {}).get("customer_documents")
+        if isinstance(cp_doc, dict):
+            return _matrix_item_allows(cp_doc, action)
+        mod_list = perms.get("customer_documents") or []
+        if action in ("download", "preview"):
+            return any(a in mod_list for a in ("view", "download", "export"))
+        if action in ("add", "edit", "delete"):
+            return action in mod_list or "write" in mod_list
+        return action in mod_list
+
+    if module_key == "service_request_docs":
+        if role == "customer":
+            return False
+        task_item = (matrix.get("task") or {}).get("task_followup")
+        req_item = ((matrix.get("more") or {}).get("operations_services") or {}).get("customer_requests")
+        checked_matrix = False
+        for it in (task_item, req_item):
+            if isinstance(it, dict):
+                checked_matrix = True
+                if _matrix_item_allows(it, "view") or _matrix_item_allows(it, "edit"):
+                    return True
+        if checked_matrix:
+            return False
+        mod_list = perms.get("tasks") or []
+        return any(a in mod_list for a in ("view", "edit", "write"))
+
+    return False
 
 SYSTEM_MENUS = [
     # Accounting & Billing
@@ -629,6 +800,21 @@ DEFAULT_ROLES = [
         ],
         "app_menu_matrix": build_role_menu_matrix("employee"),
     },
+    {
+        "role_id": "customer",
+        "name": "Customer / Contractor",
+        "description": "External contractor/client access for own Customer Portal & My Documents (View/Add/Edit/Delete)",
+        "is_system": True,
+        "permissions": {
+            "dashboard": ["view"],
+            "tasks": ["view", "add"],
+            "customer_documents": ["view", "add", "edit", "delete"],
+        },
+        "allowed_menus": [
+            "customer_documents"
+        ],
+        "app_menu_matrix": build_role_menu_matrix("customer"),
+    },
 ]
 
 def make_role_router(db, get_current_user, require_admin, log_audit):
@@ -650,6 +836,14 @@ def make_role_router(db, get_current_user, require_admin, log_audit):
                     updates["allowed_menus"] = r.get("allowed_menus", [])
                 if "app_menu_matrix" not in existing or not existing.get("app_menu_matrix"):
                     updates["app_menu_matrix"] = r.get("app_menu_matrix", build_role_menu_matrix(r["role_id"]))
+                else:
+                    cur_mat = dict(existing.get("app_menu_matrix") or {})
+                    cur_more = dict(cur_mat.get("more") or {})
+                    if "customer_portal" not in cur_more:
+                        default_mat = build_role_menu_matrix(r["role_id"])
+                        cur_more["customer_portal"] = (default_mat.get("more") or {}).get("customer_portal", {})
+                        cur_mat["more"] = cur_more
+                        updates["app_menu_matrix"] = cur_mat
                 if updates:
                     await db.roles.update_one({"role_id": r["role_id"]}, {"$set": updates})
 

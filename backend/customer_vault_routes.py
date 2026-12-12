@@ -7,6 +7,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from security_vault import encrypt_credential, decrypt_credential, mask_credential, log_audit_entry, now_utc
+from role_routes import has_effective_matrix_permission, is_admin_or_super
 from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
@@ -173,7 +174,7 @@ async def compute_document_expiry_alerts(db) -> ExpiryAlertsSummary:
         alerts=alerts
     )
 
-def make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=None, sync_db_getter=None):
+def make_customer_vault_router(db, get_current_user, require_admin_or_manager, storage_service=None, sync_db_getter=None, enrich_user_fn=None):
     router = APIRouter(prefix="/customers", tags=["customer-vault"])
 
     @router.post("/{cid}/credentials/reveal", response_model=RevealCredentialResponse)
@@ -217,6 +218,17 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
     async def get_document_expiry_alerts(current: any = Depends(get_current_user)):
         return await compute_document_expiry_alerts(db)
 
+    async def _require_customer_doc_perm(current: Any, action: str, cid: str):
+        if not has_effective_matrix_permission(current, "customers", action):
+            await log_audit_entry(
+                db=db, user=current, module="customer_documents", action=f"{action}_denied",
+                record_id=cid, old_value=None, new_value={"reason": "user_matrix_denied"}
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"User Matrix permission '{action}' required on Contractors Directory documents",
+            )
+
     @router.post("/{cid}/documents")
     async def upload_customer_document(
         cid: str,
@@ -229,9 +241,11 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
         expiry_date: Optional[str] = Form(None),
         remarks: Optional[str] = Form(None),
         description: Optional[str] = Form(None),
-        current: any = Depends(require_admin_or_manager)
+        current: any = Depends(get_current_user)
     ):
-        """Upload customer document with category, doc_type (validity/general), dates, and expiry."""
+        """Upload customer document (tagged office_internal) strictly requiring User Matrix add/edit right."""
+        if not (has_effective_matrix_permission(current, "customers", "add") or has_effective_matrix_permission(current, "customers", "edit")):
+            await _require_customer_doc_perm(current, "add", cid)
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
@@ -279,6 +293,9 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
             "size_mb": round(len(content) / (1024 * 1024), 2),
             "content_type": ct,
             "file_path": file_path,
+            "uploaded_by_id": getattr(current, "user_id", None),
+            "uploaded_by_role": getattr(current, "role", None),
+            "visibility": "office_internal",
             "uploaded_at": now_utc(),
             **meta,
         }
@@ -305,9 +322,10 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
         expiry_date: Optional[str] = Form(None),
         remarks: Optional[str] = Form(None),
         description: Optional[str] = Form(None),
-        current: any = Depends(require_admin_or_manager)
+        current: any = Depends(get_current_user)
     ):
-        """Update metadata or replace file for an existing customer document."""
+        """Update metadata or replace file for an existing customer document (requires edit right)."""
+        await _require_customer_doc_perm(current, "edit", cid)
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
@@ -406,21 +424,41 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
         user_doc = await db.users.find_one({"user_id": session.get("user_id")}, {"_id": 0, "password_hash": 0})
         if not user_doc:
             raise HTTPException(status_code=401, detail="User not found")
+        if enrich_user_fn is not None:
+            user_doc = await enrich_user_fn(user_doc)
 
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
 
-        # Strict authorization for Aadhaar, PAN and customer KYC vault
-        role = user_doc.get("role", "employee")
-        if role not in ("admin", "super_admin", "manager"):
-            if user_doc.get("customer_id") != cust.get("id") and user_doc.get("user_id") != cust.get("customer_user_id"):
-                raise HTTPException(status_code=403, detail="Unauthorized access to customer sensitive documents")
-
         docs = cust.get("documents", [])
         target = next((d for d in docs if d.get("id") == doc_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Document not found")
+
+        # Strict RBAC: Super Admin & Admin bypass; non-admin staff obey User Matrix; Customer only sees customer_owned self-uploads
+        role = user_doc.get("role", "employee")
+        uid = user_doc.get("user_id")
+        if not is_admin_or_super(user_doc):
+            if role == "customer":
+                owns_cust = (user_doc.get("customer_id") == cust.get("id") or uid == cust.get("customer_user_id"))
+                is_cust_owned = (target.get("visibility") == "customer_owned" and target.get("uploaded_by_id") == uid)
+                has_cp_right = has_effective_matrix_permission(user_doc, "customer_documents", "download")
+                if not (owns_cust and is_cust_owned and has_cp_right):
+                    await log_audit_entry(
+                        db=db, user=user_doc, module="customer_documents", action="download_denied",
+                        record_id=cust.get("id") or cid, old_value=None,
+                        new_value={"doc_id": doc_id, "reason": "office_internal_or_no_role_right"}
+                    )
+                    raise HTTPException(status_code=403, detail="Office internal documents cannot be accessed by customers")
+            else:
+                if not has_effective_matrix_permission(user_doc, "customers", "download"):
+                    await log_audit_entry(
+                        db=db, user=user_doc, module="customer_documents", action="download_denied",
+                        record_id=cust.get("id") or cid, old_value=None,
+                        new_value={"doc_id": doc_id, "reason": "user_matrix_denied"}
+                    )
+                    raise HTTPException(status_code=403, detail="User Matrix view/download right required for contractor documents")
 
         storage_key = target.get("storage_key") or target.get("file_path", "")
         filename = sanitize_filename(target.get("original_filename") or target.get("name", "document"))
@@ -516,9 +554,10 @@ def make_customer_vault_router(db, get_current_user, require_admin_or_manager, s
     async def delete_customer_document(
         cid: str,
         doc_id: str,
-        current: any = Depends(require_admin_or_manager)
+        current: any = Depends(get_current_user)
     ):
-        """Delete customer document metadata and cloud S3 object cleanly (legacy app_storage untouched)."""
+        """Delete customer document metadata and cloud S3 object cleanly (requires delete right)."""
+        await _require_customer_doc_perm(current, "delete", cid)
         cust = await db.customers.find_one({"$or": [{"id": cid}, {"customer_code": cid}]})
         if not cust:
             raise HTTPException(status_code=404, detail="Customer not found")
