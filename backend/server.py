@@ -23,7 +23,7 @@ from storage_service import (
     guess_content_type,
     sanitize_filename,
 )
-from invoice_pdf import build_invoice_pdf
+from invoice_pdf import build_invoice_pdf, build_estimate_pdf
 from customer_pdf import build_customer_pdf, generate_contractors_directory_pdf
 from payment_in_pdf import build_payment_in_pdf
 from expense_pdf import build_expense_pdf
@@ -6641,6 +6641,32 @@ async def get_invoice_pdf(iid: str, token: Optional[str] = None, authorization: 
     pdf_bytes = await run_in_threadpool(build_invoice_pdf, d, cust)
     safe_inv_no = str(d.get('invoice_no') or 'invoice').replace('/', '_')
     fname = f"{safe_inv_no}_{(d.get('date') or '').replace('-','')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{fname}"'},
+    )
+
+
+@api_router.get("/accounting/estimates/{eid}/pdf")
+async def get_estimate_pdf(eid: str, token: Optional[str] = None, authorization: Optional[str] = Header(default=None)):
+    tk = None
+    if authorization and authorization.startswith("Bearer "):
+        tk = authorization[7:]
+    elif token:
+        tk = token
+    if not tk:
+        raise HTTPException(status_code=401, detail="Auth required")
+    session = await db.user_sessions.find_one({"session_token": tk}, {"_id": 0})
+    if not session:
+        raise HTTPException(status_code=401, detail="Invalid session")
+    est = await db.estimates.find_one({"$or": [{"id": eid}, {"estimate_no": eid}]}, {"_id": 0})
+    if not est:
+        raise HTTPException(status_code=404, detail="Estimate not found")
+    cust = await db.customers.find_one({"id": est.get("customer_id")}, {"_id": 0}) if est.get("customer_id") else None
+    pdf_bytes = await run_in_threadpool(build_estimate_pdf, est, cust)
+    safe_est_no = str(est.get("estimate_no") or "estimate").replace("/", "_")
+    fname = f"{safe_est_no}_{(est.get('date') or '').replace('-', '')}.pdf"
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

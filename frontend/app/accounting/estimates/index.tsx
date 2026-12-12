@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from 'react';
-import { View, Text, StyleSheet, FlatList, Pressable, TextInput, Alert, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, FlatList, Pressable, TextInput, Alert, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing, radius, font, shadow } from '@/src/theme';
@@ -59,6 +59,16 @@ export default function EstimatesList() {
       Alert.alert('Conversion Failed', e?.message || 'Try again');
     } finally {
       setConvertingId(null);
+    }
+  };
+
+  const printEstimate = async (item: any) => {
+    try {
+      const url = await api.estimatePdfUrl(item.id);
+      if (Platform.OS === 'web' && typeof window !== 'undefined') window.open(url, '_blank');
+      else await Linking.openURL(url);
+    } catch (e: any) {
+      notify('Failed', e?.message || 'Unable to open Estimate PDF');
     }
   };
 
@@ -202,6 +212,16 @@ export default function EstimatesList() {
               {/* Actions Footer */}
               <View style={styles.cardFooter}>
                 <View style={styles.actionBtnsRow}>
+                  {/* Print Button */}
+                  <Pressable
+                    style={styles.printBtn}
+                    onPress={() => printEstimate(item)}
+                    testID={`print-est-${item.id}`}
+                  >
+                    <Ionicons name="print-outline" size={15} color={colors.brandPrimary} />
+                    <Text style={styles.printBtnText}>Print</Text>
+                  </Pressable>
+
                   {/* Edit Button */}
                   <Pressable
                     style={styles.editBtn}
@@ -283,10 +303,12 @@ const styles = StyleSheet.create({
   infoVal: { fontSize: 11, color: '#0F172A', fontWeight: '700' },
   grandTotalVal: { fontSize: font.base, color: '#059669', fontWeight: '900' },
   cardFooter: { marginTop: spacing.md, paddingTop: spacing.sm, borderTopWidth: 1, borderTopColor: '#F1F5F9' },
-  actionBtnsRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  editBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: '#EEF2FF', paddingVertical: 7, borderRadius: radius.md, borderWidth: 1, borderColor: '#C7D2FE' },
+  actionBtnsRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
+  printBtn: { flex: 1, minWidth: 80, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: '#EFF6FF', paddingVertical: 7, borderRadius: radius.md, borderWidth: 1, borderColor: '#BFDBFE' },
+  printBtnText: { color: colors.brandPrimary, fontWeight: '800', fontSize: 12 },
+  editBtn: { flex: 1, minWidth: 80, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: '#EEF2FF', paddingVertical: 7, borderRadius: radius.md, borderWidth: 1, borderColor: '#C7D2FE' },
   editBtnText: { color: '#4338CA', fontWeight: '800', fontSize: 12 },
-  deleteBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: '#FEF2F2', paddingVertical: 7, borderRadius: radius.md, borderWidth: 1, borderColor: '#FECACA' },
+  deleteBtn: { flex: 1, minWidth: 80, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: '#FEF2F2', paddingVertical: 7, borderRadius: radius.md, borderWidth: 1, borderColor: '#FECACA' },
   deleteBtnText: { color: '#DC2626', fontWeight: '800', fontSize: 12 },
   convertBtn: { flex: 1.6, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#2563EB', paddingVertical: 7, borderRadius: radius.md },
   convertBtnText: { color: '#FFF', fontWeight: '700', fontSize: 12 },

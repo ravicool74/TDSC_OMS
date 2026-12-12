@@ -120,6 +120,10 @@ export const api = {
     const token = await tokenStore.get();
     return `${getBaseUrl()}/api/invoices/${iid}/pdf?token=${encodeURIComponent(token || '')}`;
   },
+  estimatePdfUrl: async (eid: string) => {
+    const token = await tokenStore.get();
+    return `${getBaseUrl()}/api/accounting/estimates/${eid}/pdf?token=${encodeURIComponent(token || '')}`;
+  },
   getInvoiceProfitAnalysis: (iid: string) => request<any>(`/invoices/${iid}/profit-analysis`),
   incomePdfUrl: async (iid: string) => {
     const token = await tokenStore.get();

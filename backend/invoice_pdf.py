@@ -435,3 +435,264 @@ def build_invoice_pdf(inv: dict, customer: dict | None = None) -> bytes:
 
     doc.build(elems)
     return buf.getvalue()
+
+
+def build_estimate_pdf(est: dict, customer: dict | None = None) -> bytes:
+    """Return PDF bytes for an Estimate / Quotation dict using TDSC letterhead."""
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4,
+        leftMargin=12 * mm, rightMargin=12 * mm,
+        topMargin=10 * mm, bottomMargin=10 * mm,
+    )
+
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("est_body", parent=styles["BodyText"], fontName=FONT_REG, fontSize=9, leading=11)
+    small = ParagraphStyle("est_small", parent=body, fontName=FONT_REG, fontSize=8, leading=10)
+    company_hdr = ParagraphStyle("est_ch", parent=body, fontName=FONT_BOLD, fontSize=13, leading=15, textColor=rl_colors.HexColor("#0F172A"))
+    doc_title = ParagraphStyle("est_dt", parent=body, fontName=FONT_BOLD, fontSize=15, leading=18, alignment=TA_RIGHT, textColor=rl_colors.HexColor("#0F172A"))
+    bill_to = ParagraphStyle("est_bt", parent=body, fontName=FONT_BOLD, fontSize=10, backColor=rl_colors.HexColor("#EEF2FF"), borderPadding=4)
+
+    elems = []
+
+    logo_elem = None
+    if LOGO_PATH.exists():
+        try:
+            logo_elem = RLImage(str(LOGO_PATH), width=20 * mm, height=20 * mm)
+        except Exception:
+            logo_elem = None
+
+    company_lines = [
+        Paragraph(COMPANY["name"], company_hdr),
+        Paragraph(COMPANY["address_l1"], small),
+        Paragraph(COMPANY["address_l2"], small),
+        Paragraph(f"<b>Phone:</b> {COMPANY['phone']} &nbsp;|&nbsp; <b>Email:</b> {COMPANY['email']}", small),
+        Paragraph(f"<b>GSTIN:</b> {COMPANY['gstin']} &nbsp;|&nbsp; <b>State:</b> {COMPANY['state']}", small),
+    ]
+
+    if logo_elem:
+        left_sub_tbl = Table([[logo_elem, company_lines]], colWidths=[24 * mm, 86 * mm])
+        left_sub_tbl.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        left_cell = [left_sub_tbl]
+    else:
+        left_cell = company_lines
+
+    meta_rows = [
+        ["Quotation No.", str(est.get("estimate_no") or "-")],
+        ["Date", str(est.get("date") or "-")],
+        ["Status", str(est.get("status") or "draft").upper()],
+        ["Place of Supply", COMPANY["state"]],
+    ]
+    meta_tbl = Table(meta_rows, colWidths=[26 * mm, 48 * mm])
+    meta_tbl.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, -1), FONT_REG),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("ALIGN", (0, 0), (0, -1), "LEFT"),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("TEXTCOLOR", (0, 0), (0, -1), rl_colors.HexColor("#475569")),
+    ]))
+    right_cell = [Paragraph("Estimate / Quotation", doc_title), Spacer(1, 4), meta_tbl]
+
+    header_tbl = Table([[left_cell, right_cell]], colWidths=[110 * mm, 76 * mm])
+    header_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    elems.append(header_tbl)
+    elems.append(Spacer(1, 8))
+
+    # Estimate For block
+    elems.append(Paragraph("Estimate / Quotation For", bill_to))
+    cust_name = est.get("customer_name") or (customer.get("name") if customer else "-")
+    cust_code = est.get("customer_code") or (customer.get("customer_code") if customer else "")
+    cust_addr = est.get("customer_address") or (customer.get("address") if customer else "")
+    cust_mob = est.get("customer_mobile") or (customer.get("mobile") if customer else "")
+    cust_gst = (customer.get("gst_no") if customer else "") or ""
+
+    bill_lines = [Paragraph(f"<b>{cust_name}</b>" + (f" ({cust_code})" if cust_code else ""), body)]
+    if cust_addr:
+        bill_lines.append(Paragraph(str(cust_addr), small))
+    if cust_mob:
+        bill_lines.append(Paragraph(f"<b>Contact No.:</b> {cust_mob}", small))
+    if cust_gst:
+        bill_lines.append(Paragraph(f"<b>GSTIN:</b> {cust_gst}", small))
+    bill_lines.append(Paragraph(f"<b>State:</b> {COMPANY['state']}", small))
+
+    elems.append(Table([[bill_lines]], colWidths=[186 * mm], style=TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#CBD5E1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ])))
+    elems.append(Spacer(1, 6))
+
+    # Items Table (total width = 186mm)
+    items = est.get("items") or []
+    header = ["#", "Item / Service", "SAC/HSN", "Qty", "Rate", "Disc.", "GST", "Total"]
+    rows = [header]
+    total_qty = 0.0
+    calc_subtotal = 0.0
+    calc_disc = 0.0
+    calc_tax = 0.0
+    calc_grand = 0.0
+
+    for i, it in enumerate(items, 1):
+        qty = float(it.get("qty") or 0)
+        rate = float(it.get("rate") or 0)
+        disc = float(it.get("discount") or 0)
+        tax_rate = float(it.get("tax_rate") or 0)
+        base_amt = float(it.get("amount") or round(qty * rate, 2))
+        taxable = max(0.0, base_amt - disc)
+        tax_amt = float(it.get("tax_amount") if it.get("tax_amount") is not None else round(taxable * tax_rate / 100.0, 2))
+        row_tot = float(it.get("total") or round(taxable + tax_amt, 2))
+
+        total_qty += qty
+        calc_subtotal += base_amt
+        calc_disc += disc
+        calc_tax += tax_amt
+        calc_grand += row_tot
+
+        name_txt = str(it.get("name") or "")
+        desc_txt = str(it.get("description") or "").strip()
+        cell_text = f"<b>{name_txt}</b>" + (f"<br/><font size='7' color='#475569'>{desc_txt}</font>" if desc_txt else "")
+
+        rows.append([
+            str(i),
+            Paragraph(cell_text, small),
+            str(it.get("sac_hsn") or "998313"),
+            f"{qty:g}",
+            _rupee(rate),
+            _rupee(disc) if disc else "-",
+            f"{_rupee(tax_amt)}\n({tax_rate:g}%)",
+            _rupee(row_tot),
+        ])
+
+    subtotal = float(est.get("subtotal") or round(calc_subtotal, 2))
+    total_discount = float(est.get("total_discount") if est.get("total_discount") is not None else round(calc_disc, 2))
+    total_tax = float(est.get("total_tax") if est.get("total_tax") is not None else round(calc_tax, 2))
+    grand_total = float(est.get("grand_total") or round(calc_grand, 2))
+
+    if not items:
+        rows.append(["1", Paragraph("Quotation Services", small), "998313", "1", _rupee(grand_total), "-", _rupee(total_tax), _rupee(grand_total)])
+        total_qty = 1.0
+
+    rows.append(["", Paragraph("<b>Total</b>", small), "", f"{total_qty:g}", "", _rupee(total_discount) if total_discount else "-", _rupee(total_tax), _rupee(grand_total)])
+
+    items_tbl = Table(
+        rows,
+        colWidths=[8 * mm, 60 * mm, 18 * mm, 12 * mm, 22 * mm, 18 * mm, 22 * mm, 26 * mm],
+        repeatRows=1,
+    )
+    items_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0F172A")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), FONT_BOLD),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("ALIGN", (2, 0), (2, -1), "CENTER"),
+        ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("GRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#CBD5E1")),
+        ("BACKGROUND", (0, -1), (-1, -1), rl_colors.HexColor("#F1F5F9")),
+        ("FONTNAME", (0, -1), (-1, -1), FONT_BOLD),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+    ]))
+    elems.append(items_tbl)
+    elems.append(Spacer(1, 6))
+
+    # Amount in Words + Totals
+    amounts_rows = [
+        ["Sub Total", _rupee(subtotal)],
+    ]
+    if total_discount > 0:
+        amounts_rows.append(["Discount", f"- {_rupee(total_discount)}"])
+    amounts_rows.append(["Total Tax (GST)", _rupee(total_tax)])
+    amounts_rows.append(["Grand Total", _rupee(grand_total)])
+
+    amounts_tbl = Table(amounts_rows, colWidths=[35 * mm, 40 * mm])
+    last_idx = len(amounts_rows) - 1
+    amounts_tbl.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (-1, -1), FONT_REG),
+        ("FONTSIZE", (0, 0), (-1, -1), 9.5),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("LINEABOVE", (0, last_idx), (-1, last_idx), 0.5, rl_colors.HexColor("#0F172A")),
+        ("FONTNAME", (0, last_idx), (-1, last_idx), FONT_BOLD),
+        ("TEXTCOLOR", (0, last_idx), (-1, last_idx), rl_colors.HexColor("#059669")),
+    ]))
+    words_para = Paragraph(
+        f"<b>Quotation Amount In Words</b><br/>{number_to_indian_words(grand_total)}",
+        body,
+    )
+    words_tbl = Table([[words_para, amounts_tbl]], colWidths=[110 * mm, 76 * mm])
+    words_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    elems.append(words_tbl)
+    elems.append(Spacer(1, 8))
+
+    # Notes + Terms + Signatory
+    notes = est.get("notes") or ""
+    desc_lines = [Paragraph("<b>Notes / Remarks</b>", small)]
+    desc_lines.append(Paragraph(notes if notes else "Thank you for your interest in our services.", small))
+
+    terms_lines = [
+        Paragraph("<b>Terms and Conditions</b>", small),
+        Paragraph("1. This is an Estimate / Quotation and not a final Tax Invoice.", small),
+        Paragraph("2. Rates & applicable taxes are valid subject to final confirmation.", small),
+    ]
+    signatory_name = SIGNATORY
+    if FONT_DEV in ("Helvetica-Bold", "Helvetica") and signatory_name == "अंजू कुमारी":
+        signatory_name = "Anju Kumari"
+    signatory_lines = [
+        Paragraph(f"For: <b>{COMPANY['name']}</b>", small),
+        Spacer(1, 14),
+        Paragraph(f"<b>{signatory_name}</b>", ParagraphStyle("est_sig", parent=body, fontName=FONT_DEV, fontSize=10, alignment=TA_RIGHT)),
+        Paragraph("Authorized Signatory", ParagraphStyle("est_sig2", parent=small, fontName=FONT_REG, alignment=TA_RIGHT)),
+    ]
+    bottom_tbl = Table([[desc_lines, terms_lines, signatory_lines]], colWidths=[68 * mm, 58 * mm, 60 * mm])
+    bottom_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOX", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#CBD5E1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.3, rl_colors.HexColor("#E2E8F0")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    elems.append(bottom_tbl)
+    elems.append(Spacer(1, 6))
+
+    bank_para = [
+        Paragraph("<b>Bank Details</b>", small),
+        Paragraph(f"<b>Name:</b> {BANK['name']}", small),
+        Paragraph(f"<b>Account No.:</b> {BANK['account_no']}", small),
+        Paragraph(f"<b>IFSC code:</b> {BANK['ifsc']}", small),
+        Paragraph(f"<b>Account Holder's Name:</b> {BANK['holder']}", small),
+    ]
+    bank_tbl = Table([[bank_para]], colWidths=[186 * mm])
+    bank_tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#CBD5E1")),
+        ("BACKGROUND", (0, 0), (-1, -1), rl_colors.HexColor("#F8FAFC")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    elems.append(bank_tbl)
+
+    doc.build(elems)
+    return buf.getvalue()

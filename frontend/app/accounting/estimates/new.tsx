@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, StyleSheet, ScrollView, TextInput, Pressable, Alert, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, ScrollView, TextInput, Pressable, Alert, ActivityIndicator, Linking, Platform } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing, radius, font, shadow } from '@/src/theme';
 import { api } from '@/src/api';
+import { notify } from '@/src/dialog';
 import { ScreenHeader } from '@/src/ScreenHeader';
 import { PrimaryButton } from '@/src/ui';
 import { CustomerSearchModal, PickedParty } from '@/src/CustomerSearchModal';
@@ -193,9 +194,32 @@ export default function NewEstimate() {
     }
   };
 
+  const handlePrintEdit = async () => {
+    if (!editId) return;
+    try {
+      const url = await api.estimatePdfUrl(editId);
+      if (Platform.OS === 'web' && typeof window !== 'undefined') window.open(url, '_blank');
+      else await Linking.openURL(url);
+    } catch (e: any) {
+      notify('Failed', e?.message || 'Unable to open Estimate PDF');
+    }
+  };
+
   return (
     <View style={styles.root}>
-      <ScreenHeader title={editId ? `Edit Estimate (${estimateNo || 'Quotation'})` : "New Estimate / Quotation"} />
+      <ScreenHeader
+        title={editId ? `Edit Estimate (${estimateNo || 'Quotation'})` : "New Estimate / Quotation"}
+        right={editId ? (
+          <Pressable
+            onPress={handlePrintEdit}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#EFF6FF', borderWidth: 1, borderColor: '#BFDBFE', paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill }}
+            testID="btn-print-estimate-edit"
+          >
+            <Ionicons name="print-outline" size={16} color={colors.brandPrimary} />
+            <Text style={{ fontSize: 12, fontWeight: '800', color: colors.brandPrimary }}>Print</Text>
+          </Pressable>
+        ) : undefined}
+      />
 
       {loadingExisting ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
