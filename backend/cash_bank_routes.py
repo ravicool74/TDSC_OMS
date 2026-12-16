@@ -9,6 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from pathlib import Path
 from storage_service import validate_upload_bytes, guess_content_type, sanitize_filename
+from closing_balance_helper import is_valid_contra_tx
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -542,6 +543,8 @@ def make_cash_bank_router(db, get_current_user, require_admin, require_admin_or_
         contra_entries = []
 
         for t in contra_txs:
+            if not is_valid_contra_tx(t):
+                continue
             t_amt = float(t.get("amount") or 0.0)
             is_in = (t.get("deposit_to") == "Cash in Hand")
             d = t.get("transfer_date") or ""

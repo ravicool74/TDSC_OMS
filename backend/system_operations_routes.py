@@ -3,6 +3,7 @@ from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from security_vault import log_audit_entry, now_utc
+from closing_balance_helper import is_valid_contra_tx
 
 class SearchResultItem(BaseModel):
     module: str  # customer, invoice, employee, task, document
@@ -586,6 +587,7 @@ def make_system_operations_router(db, get_current_user, require_admin):
                 else:
                     running_balances["cash_in_hand"] -= amt
 
+            known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
             prior_contra = await db.bank_transactions.find(
                 {"transfer_date": {"$gte": start_date, "$lt": from_d}},
                 {"_id": 0}
@@ -597,6 +599,15 @@ def make_system_operations_router(db, get_current_user, require_admin):
                 w_from = c.get("withdraw_from")
                 d_to = c.get("deposit_to")
                 ttype = c.get("transfer_type")
+                if ttype == "pg_settlement":
+                    tgt = d_to if d_to in running_balances else sbi_id
+                    if tgt in running_balances:
+                        running_balances[tgt] += amt
+                    continue
+                elif ttype == "pg_settlement_clearing":
+                    continue
+                elif not is_valid_contra_tx(c, known_bank_ids):
+                    continue
                 if w_from == "Cash in Hand" or ttype == "cash_to_bank":
                     running_balances["cash_in_hand"] -= amt
                     tgt = d_to if d_to in running_balances else sbi_id

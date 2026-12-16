@@ -2,6 +2,31 @@ import asyncio
 from datetime import datetime
 from typing import Dict, Any, Optional, Tuple
 
+
+TRUE_CONTRA_TYPES = {"cash_to_bank", "bank_to_cash", "bank_to_bank"}
+LEGACY_CONTRA_TYPES = {None, "", "contra"}
+
+
+def is_valid_contra_tx(tx: Dict[str, Any], known_bank_ids: Optional[set] = None) -> bool:
+    """
+    Return True ONLY when a bank_transactions document represents a legitimate
+    Contra Transfer (Cash <-> Bank or own Bank <-> Bank).
+    Excludes non-contra records such as expense, receipt, adjust_balance,
+    pg_collection, pg_settlement, pg_settlement_clearing, cheque_deposit, etc.
+    """
+    raw_type = tx.get("transfer_type")
+    ttype = raw_type.strip().lower() if isinstance(raw_type, str) else raw_type
+    if ttype in TRUE_CONTRA_TYPES:
+        return True
+    if ttype in LEGACY_CONTRA_TYPES:
+        w_from = tx.get("withdraw_from")
+        d_to = tx.get("deposit_to")
+        if w_from == "Cash in Hand" or d_to == "Cash in Hand":
+            return True
+        if known_bank_ids and w_from in known_bank_ids and d_to in known_bank_ids:
+            return True
+    return False
+
 async def calculate_closing_balances(db, as_of_date: Optional[str] = None) -> Dict[str, Any]:
     """
     Computes exact Closing Balances according to TDSC OMS Golden Roll-Forward rules:
@@ -162,7 +187,8 @@ async def calculate_closing_balances(db, as_of_date: Optional[str] = None) -> Di
         if amt > 0:
             running_balances[acc_id] = running_balances.get(acc_id, 0.0) - amt
 
-    # 5. Contra / Bank Transfers
+    # 5. Contra / Bank Transfers (strictly true contra + PG settlement; ignore expense/receipt/adjust_balance)
+    known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
     contra_txs = await db.bank_transactions.find(
         {"transfer_date": {"$gte": start_date, "$lte": as_of_date}},
         {"_id": 0}
@@ -180,6 +206,8 @@ async def calculate_closing_balances(db, as_of_date: Optional[str] = None) -> Di
                 running_balances[tgt] += amt
             continue
         elif ttype == "pg_settlement_clearing":
+            continue
+        elif not is_valid_contra_tx(c, known_bank_ids):
             continue
         elif w_from == "Cash in Hand" or ttype == "cash_to_bank":
             running_balances["cash_in_hand"] -= amt

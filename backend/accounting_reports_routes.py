@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta, date
 from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from closing_balance_helper import is_valid_contra_tx
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -740,6 +741,7 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                     if amt > 0:
                         running_balances[acc_id] = running_balances.get(acc_id, 0.0) - amt
 
+                known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
                 prior_contra = await db.bank_transactions.find(
                     {"transfer_date": {"$gte": start_date, "$lt": eff_from}},
                     {"_id": 0}
@@ -756,6 +758,8 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                             running_balances[tgt] += amt
                         continue
                     elif ttype == "pg_settlement_clearing":
+                        continue
+                    elif not is_valid_contra_tx(c, known_bank_ids):
                         continue
                     elif w_from == "Cash in Hand" or ttype == "cash_to_bank":
                         running_balances["cash_in_hand"] -= amt
@@ -940,6 +944,7 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                 contra_query["transfer_date"] = {"$gte": from_date}
             elif to_date:
                 contra_query["transfer_date"] = {"$lte": to_date}
+            known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
             contra_period = await db.bank_transactions.find(contra_query, {"_id": 0}).to_list(2000)
 
             for ct in contra_period:
@@ -985,6 +990,8 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                     })
                     continue
                 elif ttype == "pg_settlement_clearing":
+                    continue
+                elif not is_valid_contra_tx(ct, known_bank_ids):
                     continue
                 elif w_from == "Cash in Hand" or ttype == "cash_to_bank":
                     desc = f"Cash Deposit to Bank ({d_to})"
@@ -1624,6 +1631,7 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                     else:
                         running_balances["cash_in_hand"] -= amt
 
+                known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
                 prior_contra = await db.bank_transactions.find(
                     {"transfer_date": {"$gte": start_date, "$lt": eff_from}},
                     {"_id": 0}
@@ -1640,6 +1648,8 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                             running_balances[tgt] += amt
                         continue
                     elif ttype == "pg_settlement_clearing":
+                        continue
+                    elif not is_valid_contra_tx(c, known_bank_ids):
                         continue
                     elif w_from == "Cash in Hand" or ttype == "cash_to_bank":
                         running_balances["cash_in_hand"] -= amt
@@ -1843,6 +1853,7 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                         })
 
                 # 4. Contra Transfers in range
+                known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
                 for ct in contra_period:
                     amt = float(ct.get("amount") or 0.0)
                     if amt <= 0: continue
@@ -1872,6 +1883,8 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                             })
                         continue
                     elif ttype == "pg_settlement_clearing":
+                        continue
+                    elif not is_valid_contra_tx(ct, known_bank_ids):
                         continue
 
                     # Inflow to selected bank (e.g. Cash in Hand deposited to Bank, or other bank transfer)
@@ -2139,9 +2152,12 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                         })
 
                 # 4. Contra Transfers in range involving Cash in Hand
+                known_bank_ids = {b.get("id") for b in all_banks if b.get("id")}
                 for ct in contra_period:
                     amt = float(ct.get("amount") or 0.0)
                     if amt <= 0: continue
+                    if not is_valid_contra_tx(ct, known_bank_ids):
+                        continue
                     d = ct.get("transfer_date")
                     ct_id = ct.get("id") or str(ct.get("_id", ""))
                     w_from = ct.get("withdraw_from")
@@ -3437,6 +3453,8 @@ def make_accounting_reports_router(db, get_current_user, require_admin, require_
                     cash_summary_calc -= float(exp.get("amount") or 0.0)
             contra_txs = await db.bank_transactions.find({"$or": [{"withdraw_from": "Cash in Hand"}, {"deposit_to": "Cash in Hand"}]}, {"_id": 0}).to_list(1000)
             for ct in contra_txs:
+                if not is_valid_contra_tx(ct):
+                    continue
                 c_amt = float(ct.get("amount") or 0.0)
                 if ct.get("deposit_to") == "Cash in Hand":
                     cash_summary_calc += c_amt
